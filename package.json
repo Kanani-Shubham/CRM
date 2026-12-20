@@ -1,0 +1,46 @@
+{
+  "name": "grow-socialee-portal",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Grow Socialee — Internal Office Management Portal",
+  "scripts": {
+    "dev": "concurrently -k -n API,WEB -c green,cyan \"npm.cmd run dev:server\" \"npm.cmd run dev:client\"",
+    "dev:server": "tsx watch --clear-screen=false --exclude \"data/**\" --exclude \"src/**\" --exclude \"dist/**\" server/index.ts",
+    "dev:client": "vite",
+    "build": "tsc --noEmit && vite build",
+    "start": "tsx server/index.ts",
+    "start:prod": "tsx server/prod.ts",
+    "create-admin": "tsx server/create-admin.ts",
+    "seed": "tsx server/seed.ts",
+    "test": "tsx --test server/tests/*.test.ts"
+  },
+  "dependencies": {
+    "@fontsource/archivo": "^5.3.1",
+    "clsx": "^2.1.1",
+    "cookie-parser": "^1.4.7",
+    "express": "^5.1.0",
+    "framer-motion": "^12.10.5",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.6.0",
+    "recharts": "^2.15.3",
+    "tailwind-merge": "^3.3.0",
+    "zod": "^3.25.28"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/cookie-parser": "^1.4.8",
+    "@types/express": "^5.0.2",
+    "@types/node": "^22.15.18",
+    "@types/react": "^19.1.5",
+    "@types/react-dom": "^19.1.5",
+    "@vitejs/plugin-react": "^4.5.0",
+    "concurrently": "^9.1.2",
+    "tailwindcss": "^4.1.7",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

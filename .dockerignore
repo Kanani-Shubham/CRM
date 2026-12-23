@@ -1,5 +1,17 @@
 node_modules
 data
+backups
 dist
+credentials
+.firebase
+emulator-data
 .env
+.env.*
+new.env
+!.env.example
+*service-account*.json
+firebase-adminsdk-*.json
+*.db
+*.db-shm
+*.db-wal
 *.log

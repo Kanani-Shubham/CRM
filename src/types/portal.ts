@@ -1,41 +1,72 @@
 export type RoleSlug = "admin" | "manager" | "employee";
 export type EmploymentStatus = "active" | "on_leave" | "inactive";
+export type AccountStatus = "pending" | "approved" | "rejected" | "disabled";
+export type AuthState =
+  | "loading"
+  | "unauthenticated"
+  | "needs_profile"
+  | "unverified"
+  | "pending"
+  | "rejected"
+  | "disabled"
+  | "approved";
 export type TaskStatus = "todo" | "in_progress" | "under_review" | "revision_required" | "completed";
 
 export interface AuthUser {
-  id: number;
+  id: string;
+  uid: string;
   email: string;
+  displayName: string;
+  photoURL: string;
   roleSlug: RoleSlug;
   roleName: string;
-  isDemo: boolean;
+  accountStatus: AccountStatus;
+  emailVerified: boolean;
+  authProviders: string[];
   permissions: string[];
   profile: {
-    id: number;
+    id: string;
     employeeCode: string;
     fullName: string;
     designation: string;
-    departmentId: number | null;
+    departmentId: string | null;
     departmentName: string;
     avatarUrl: string;
     employmentStatus: EmploymentStatus;
   };
 }
 
-export interface DemoAccount {
+export interface PendingRegistrationItem {
+  id: string;
   email: string;
-  role_slug: RoleSlug;
-  role_name: string;
-  full_name: string;
+  fullName: string;
+  photoURL: string;
+  emailVerified: boolean;
+  accountStatus: AccountStatus;
+  authProviders: string[];
+  createdAt: string;
+}
+
+export interface InvitationItem {
+  id: string;
+  email: string;
+  fullName: string;
   designation: string;
-  department_name: string;
+  departmentId: string | null;
+  departmentName: string;
+  roleSlug: RoleSlug;
+  employeeCode: string;
+  status: string;
+  createdAt: string;
+  expiresAt: string | null;
 }
 
 export interface EmployeeListItem {
-  id: number;
+  id: string;
   employeeCode: string;
   fullName: string;
   designation: string;
-  departmentId: number | null;
+  departmentId: string | null;
   departmentName: string;
   roleSlug: RoleSlug;
   roleName: string;
@@ -46,22 +77,22 @@ export interface EmployeeListItem {
   skills: string[];
   avatarUrl: string;
   employmentStatus: EmploymentStatus;
+  accountStatus: AccountStatus;
   isActive: boolean;
-  isDemo: boolean;
   reportingManagerName: string | null;
 }
 
 export interface EmployeeProfileResponse {
   employee: {
-    id: number;
+    id: string;
     employeeCode: string;
     fullName: string;
     designation: string;
-    departmentId: number | null;
+    departmentId: string | null;
     departmentName: string;
     roleSlug: RoleSlug;
     roleName: string;
-    reportingManagerId: number | null;
+    reportingManagerId: string | null;
     reportingManagerName: string | null;
     joiningDate: string;
     workEmail: string;
@@ -70,19 +101,20 @@ export interface EmployeeProfileResponse {
     avatarUrl: string;
     bio: string;
     employmentStatus: EmploymentStatus;
+    accountStatus: AccountStatus;
     isActive: boolean;
-    isDemo: boolean;
     confidential: {
       personalEmail: string;
       emergencyContact: string;
       address: string;
+      dateOfBirth?: string;
       hrNotes: string | null;
     } | null;
   };
   tabs: {
     attendanceRestricted: boolean;
     attendance: Array<{
-      id: number;
+      id: string;
       work_date: string;
       check_in_at: string | null;
       check_out_at: string | null;
@@ -93,7 +125,7 @@ export interface EmployeeProfileResponse {
     }> | null;
     tasksRestricted?: boolean;
     tasks: Array<{
-      id: number;
+      id: string;
       title: string;
       priority: string;
       status: TaskStatus;
@@ -101,7 +133,7 @@ export interface EmployeeProfileResponse {
       project_name: string | null;
     }>;
     projects: Array<{
-      id: number;
+      id: string;
       name: string;
       client_name: string;
       status: string;
@@ -112,7 +144,7 @@ export interface EmployeeProfileResponse {
       progressPercent: number;
     }>;
     documents: Array<{
-      id: number;
+      id: string;
       title: string;
       category: string;
       description: string;
@@ -128,7 +160,7 @@ export interface DashboardResponse {
     today: string;
     serverNow: string;
     attendance: {
-      id: number;
+      id: string;
       work_date: string;
       check_in_at: string | null;
       check_out_at: string | null;
@@ -138,29 +170,29 @@ export interface DashboardResponse {
       liveMinutesToday: number;
     } | null;
     tasksDueToday: Array<{
-      id: number;
+      id: string;
       title: string;
       priority: string;
       status: TaskStatus;
       due_date: string | null;
       aspect_ratio: string;
       export_format: string;
-      project_id: number | null;
+      project_id: string | null;
       project_name: string | null;
     }>;
     pendingTasks: Array<{
-      id: number;
+      id: string;
       title: string;
       priority: string;
       status: TaskStatus;
       due_date: string | null;
       aspect_ratio: string;
       export_format: string;
-      project_id: number | null;
+      project_id: string | null;
       project_name: string | null;
     }>;
     upcomingDeadlines: Array<{
-      id: number;
+      id: string;
       title: string;
       priority: string;
       status: TaskStatus;
@@ -168,7 +200,7 @@ export interface DashboardResponse {
       project_name: string | null;
     }>;
     assignedProjects: Array<{
-      id: number;
+      id: string;
       name: string;
       client_name: string;
       is_internal: number;
@@ -180,7 +212,7 @@ export interface DashboardResponse {
       progressPercent: number;
     }>;
     recentAnnouncements: Array<{
-      id: number;
+      id: string;
       title: string;
       body: string;
       category: string;
@@ -190,7 +222,7 @@ export interface DashboardResponse {
       author_designation: string | null;
     }>;
     upcomingHolidays: Array<{
-      id: number;
+      id: string;
       title: string;
       holiday_date: string;
       type: string;
@@ -208,9 +240,10 @@ export interface DashboardResponse {
       activeProjects: number;
       avgProjectCompletion: number;
       pendingApprovalsCount: number;
+      pendingRegistrationsCount?: number;
     };
     projects: Array<{
-      id: number;
+      id: string;
       name: string;
       client_name: string;
       is_internal: number;
@@ -221,7 +254,7 @@ export interface DashboardResponse {
       progressPercent: number;
     }>;
     teamWorkload: Array<{
-      user_id: number;
+      user_id: string;
       full_name: string;
       designation: string;
       department_name: string;
@@ -230,7 +263,7 @@ export interface DashboardResponse {
       review_tasks: number;
     }>;
     attendanceSnapshot: Array<{
-      userId: number;
+      userId: string;
       employeeCode: string;
       fullName: string;
       designation: string;
@@ -241,8 +274,8 @@ export interface DashboardResponse {
       lateMinutes: number;
     }>;
     pendingApprovals: Array<{
-      id: number;
-      user_id: number;
+      id: string;
+      user_id: string;
       leave_type: string;
       start_date: string;
       end_date: string;
@@ -254,7 +287,7 @@ export interface DashboardResponse {
       department_name: string;
     }>;
     recentAuditLogs: Array<{
-      id: number;
+      id: string;
       action: string;
       target_type: string;
       target_id: string;
@@ -265,7 +298,7 @@ export interface DashboardResponse {
 }
 
 export interface NotificationItem {
-  id: number;
+  id: string;
   type: string;
   title: string;
   body: string;

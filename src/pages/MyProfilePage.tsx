@@ -1,7 +1,8 @@
-import { Activity, Bell, KeyRound, Save, ShieldCheck } from "lucide-react";
-import { useEffect, useState, type FormEvent } from "react";
+import { Activity, Bell, Camera, KeyRound, LogOut, Mail, Save, ShieldCheck } from "lucide-react";
+import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { Avatar, Badge, Button, Card, Skeleton, Switch } from "@/components/ui/Primitives";
 import { useAuth } from "@/context/AuthContext";
+import { useTheme } from "@/context/ThemeContext";
 import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
 import type { EmployeeProfileResponse } from "@/types/portal";
@@ -12,9 +13,11 @@ interface ExtrasPayload {
     task_alerts: boolean;
     leave_alerts: boolean;
     announcement_alerts: boolean;
+    theme?: "light" | "dark";
+    atmosphere?: "tahoe" | "mist" | "aurora";
   };
   activity: Array<{
-    id: number;
+    id: string;
     action: string;
     target_type: string;
     target_id: string;
@@ -23,12 +26,15 @@ interface ExtrasPayload {
 }
 
 export function MyProfilePage() {
-  const { user, refreshUser } = useAuth();
+  const { user, refreshUser, changePassword, changeEmail, logout } = useAuth();
+  const { theme, atmosphere, setTheme, setAtmosphere } = useTheme();
   const { pushToast } = useToast();
 
   const [loading, setLoading] = useState(true);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
+  const [savingEmail, setSavingEmail] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   const [form, setForm] = useState({
     phone: "",
@@ -43,6 +49,11 @@ export function MyProfilePage() {
     currentPassword: "",
     newPassword: "",
     confirmPassword: "",
+  });
+
+  const [emailForm, setEmailForm] = useState({
+    currentPassword: "",
+    newEmail: "",
   });
 
   const [prefs, setPrefs] = useState({
@@ -68,11 +79,26 @@ export function MyProfilePage() {
           skills: res.employee.skills.join(", "),
           bio: res.employee.bio || "",
         });
-        setPrefs(extras.preferences);
+        setPrefs({
+          email_notifications: extras.preferences.email_notifications,
+          task_alerts: extras.preferences.task_alerts,
+          leave_alerts: extras.preferences.leave_alerts,
+          announcement_alerts: extras.preferences.announcement_alerts,
+        });
+        if (extras.preferences.theme === "dark" || extras.preferences.theme === "light") {
+          setTheme(extras.preferences.theme);
+        }
+        if (
+          extras.preferences.atmosphere === "tahoe" ||
+          extras.preferences.atmosphere === "mist" ||
+          extras.preferences.atmosphere === "aurora"
+        ) {
+          setAtmosphere(extras.preferences.atmosphere);
+        }
         setActivity(extras.activity);
       })
       .finally(() => setLoading(false));
-  }, [user]);
+  }, [user, setTheme, setAtmosphere]);
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -110,15 +136,9 @@ export function MyProfilePage() {
     }
     setSavingPassword(true);
     try {
-      await apiRequest("/api/auth/change-password", {
-        method: "POST",
-        body: JSON.stringify({
-          currentPassword: pwForm.currentPassword,
-          newPassword: pwForm.newPassword,
-        }),
-      });
+      await changePassword(pwForm.currentPassword, pwForm.newPassword);
       setPwForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
-      pushToast("Password changed", "success");
+      pushToast("Password changed", "success", "Updated in Firebase Authentication.");
     } catch (err) {
       pushToast("Password update failed", "error", err instanceof Error ? err.message : undefined);
     } finally {
@@ -126,12 +146,60 @@ export function MyProfilePage() {
     }
   };
 
+  const handleChangeEmail = async (e: FormEvent) => {
+    e.preventDefault();
+    setSavingEmail(true);
+    try {
+      await changeEmail(emailForm.currentPassword, emailForm.newEmail);
+      setEmailForm({ currentPassword: "", newEmail: "" });
+      pushToast(
+        "Verification link sent",
+        "info",
+        "Confirm the link sent to your new email address to complete the change."
+      );
+    } catch (err) {
+      pushToast("Email update failed", "error", err instanceof Error ? err.message : undefined);
+    } finally {
+      setSavingEmail(false);
+    }
+  };
+
+  const handleAvatarUpload = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !user) return;
+    if (file.size > 5 * 1024 * 1024) {
+      pushToast("Image exceeds 5 MB limit", "error");
+      return;
+    }
+    setUploadingAvatar(true);
+    const reader = new FileReader();
+    reader.onload = async () => {
+      try {
+        await apiRequest(`/api/employees/${user.id}/avatar`, {
+          method: "POST",
+          body: JSON.stringify({
+            fileName: file.name,
+            mimeType: file.type || "image/jpeg",
+            base64Data: String(reader.result || ""),
+          }),
+        });
+        await refreshUser(false);
+        pushToast("Profile photo updated", "success");
+      } catch (err) {
+        pushToast("Upload failed", "error", err instanceof Error ? err.message : undefined);
+      } finally {
+        setUploadingAvatar(false);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
   const togglePref = async (key: keyof typeof prefs) => {
     const next = { ...prefs, [key]: !prefs[key] };
     setPrefs(next);
     await apiRequest("/api/profile/preferences", {
       method: "PUT",
-      body: JSON.stringify(next),
+      body: JSON.stringify({ ...next, theme, atmosphere }),
     });
     pushToast("Preferences saved", "success");
   };
@@ -155,19 +223,51 @@ export function MyProfilePage() {
       </div>
 
       <Card variant="glass" className="p-6">
-        <div className="flex flex-wrap items-center gap-4">
-          <Avatar name={user.profile.fullName} src={user.profile.avatarUrl} size="xl" />
-          <div>
-            <div className="flex items-center gap-2.5">
-              <h2 className="text-[20px] font-semibold">{user.profile.fullName}</h2>
-              <Badge tone="sage">{user.roleName}</Badge>
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="relative">
+              <Avatar name={user.profile.fullName} src={user.profile.avatarUrl} size="xl" />
+              <label
+                title="Upload profile photo"
+                className="absolute -bottom-1 -right-1 flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-[var(--gs-border)] bg-[var(--gs-card-solid)] text-[var(--gs-text)] shadow-sm hover:bg-[var(--gs-sage-soft)]"
+              >
+                <Camera className="h-3.5 w-3.5" />
+                <input
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  onChange={handleAvatarUpload}
+                  disabled={uploadingAvatar}
+                  className="hidden"
+                />
+              </label>
             </div>
-            <p className="text-[13.5px] text-[var(--gs-muted)]">
-              {user.profile.designation} · {user.profile.departmentName} ·{" "}
-              {user.profile.employeeCode}
-            </p>
-            <p className="mt-1 text-[12.5px] text-[var(--gs-muted)]">{user.email}</p>
+            <div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h2 className="text-[20px] font-semibold">{user.profile.fullName}</h2>
+                <Badge tone="sage">{user.roleName}</Badge>
+                {user.emailVerified && <Badge tone="success">Verified</Badge>}
+              </div>
+              <p className="text-[13.5px] text-[var(--gs-muted)]">
+                {user.profile.designation} · {user.profile.departmentName} ·{" "}
+                {user.profile.employeeCode}
+              </p>
+              <p className="mt-1 text-[12.5px] text-[var(--gs-muted)]">
+                {user.email}
+                {user.authProviders.length > 0 && (
+                  <> · Linked: {user.authProviders.map((p) => (p === "google.com" ? "Google" : "Email")).join(", ")}</>
+                )}
+              </p>
+            </div>
           </div>
+
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void logout(true)}
+            icon={<LogOut className="h-3.5 w-3.5" />}
+          >
+            Sign Out All Devices
+          </Button>
         </div>
       </Card>
 
@@ -311,6 +411,39 @@ export function MyProfilePage() {
               </div>
               <Button type="submit" loading={savingPassword} className="w-full">
                 Update Password
+              </Button>
+            </form>
+          </Card>
+
+          <Card>
+            <div className="flex items-center gap-2">
+              <Mail className="h-4.5 w-4.5 text-[var(--gs-accent-text)]" />
+              <h3 className="text-[16px] font-semibold">Change Email</h3>
+            </div>
+            <form onSubmit={handleChangeEmail} className="mt-4 space-y-3">
+              <div>
+                <label className="mb-1 block text-[12.5px] font-medium">New Email</label>
+                <input
+                  type="email"
+                  required
+                  value={emailForm.newEmail}
+                  onChange={(e) => setEmailForm({ ...emailForm, newEmail: e.target.value })}
+                  className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-[12.5px] font-medium">
+                  Current Password (for password accounts)
+                </label>
+                <input
+                  type="password"
+                  value={emailForm.currentPassword}
+                  onChange={(e) => setEmailForm({ ...emailForm, currentPassword: e.target.value })}
+                  className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+                />
+              </div>
+              <Button type="submit" variant="outline" loading={savingEmail} className="w-full">
+                Send Verification to New Email
               </Button>
             </form>
           </Card>

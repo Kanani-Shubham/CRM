@@ -1,19 +1,24 @@
 import { createApp } from "./app.js";
-import { createDatabase } from "./db.js";
-import { seedDemoData } from "./seed.js";
+import { loadEnv } from "./env.js";
+import { getFirebaseAdmin } from "./firebase/admin.js";
+import { ensureSystemTaxonomy } from "./firebase/taxonomy.js";
 
-const port = Number(process.env.PORT || 3001);
-const db = createDatabase();
+async function start() {
+  loadEnv();
+  const port = Number(process.env.PORT || 3001);
 
-if (process.env.NODE_ENV !== "production" && process.env.ALLOW_DEMO_SEED !== "false") {
-  const res = seedDemoData(db, false);
-  if (res.seeded) {
-    console.log(`[Grow Socialee] Seeded ${res.count} development demo team members.`);
-  }
+  const services = getFirebaseAdmin();
+  await ensureSystemTaxonomy(services.db);
+
+  const app = createApp(services);
+  app.listen(port, () => {
+    console.log(
+      `[Grow Socialee] API listening on http://localhost:${port} (Firebase project: ${services.projectId}, emulator: ${services.useEmulator})`
+    );
+  });
 }
 
-const app = createApp(db);
-
-app.listen(port, () => {
-  console.log(`[Grow Socialee] API server listening on http://localhost:${port}`);
+start().catch((err) => {
+  console.error("[Grow Socialee] Fatal startup error:", err instanceof Error ? err.message : err);
+  process.exit(1);
 });

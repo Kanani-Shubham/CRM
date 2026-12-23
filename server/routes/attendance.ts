@@ -1,16 +1,17 @@
-import type { DatabaseSync } from "node:sqlite";
 import { Router } from "express";
 import { z } from "zod";
-import { requirePermission } from "../auth.js";
-import { logAudit } from "../db.js";
-
-function getSettingInt(db: DatabaseSync, key: string, fallback: number): number {
-  const row = db.prepare(`SELECT value FROM company_settings WHERE key = ?`).get(key) as
-    | { value: string }
-    | undefined;
-  const parsed = row ? Number(row.value) : NaN;
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import {
+  COLLECTIONS,
+  computeLateMinutes,
+  getBusinessDate,
+  getDocsByIds,
+  getSettingInt,
+  serverTimestamp,
+  toIsoOrNull,
+} from "../firebase/firestore.js";
+import { requirePermission } from "../middleware/firebaseAuth.js";
 
 const editAttendanceSchema = z.object({
   status: z.enum(["present", "late", "half_day", "absent", "on_leave"]).optional(),
@@ -19,157 +20,204 @@ const editAttendanceSchema = z.object({
   note: z.string().max(400).optional(),
 });
 
-export function createAttendanceRouter(db: DatabaseSync): Router {
+export function createAttendanceRouter(services: FirebaseAdminServices): Router {
   const router = Router();
+  const { db } = services;
 
-  // Current day attendance state + recent history + breaks (and team overview if attendance.view_all)
-  router.get("/overview", requirePermission("attendance.self"), (req, res) => {
+  router.get("/overview", requirePermission("attendance.self"), async (req, res) => {
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
+    const today = getBusinessDate(now);
+    const attDocId = `${req.user!.uid}_${today}`;
 
-    const todayRecord = db
-      .prepare(
-        `SELECT id, work_date, check_in_at, check_out_at, status, late_minutes, total_minutes, note
-         FROM attendance_records
-         WHERE user_id = ? AND work_date = ?`
-      )
-      .get(req.user!.id, today) as
-      | {
-          id: number;
-          work_date: string;
-          check_in_at: string | null;
-          check_out_at: string | null;
-          status: string;
-          late_minutes: number;
-          total_minutes: number;
-          note: string;
-        }
-      | undefined;
+    const [startHour, startMinute, graceMinutes, todaySnap, historySnap] = await Promise.all([
+      getSettingInt(db, "work_start_hour", 10),
+      getSettingInt(db, "work_start_minute", 0),
+      getSettingInt(db, "late_grace_minutes", 15),
+      db.collection(COLLECTIONS.attendanceRecords).doc(attDocId).get(),
+      db
+        .collection(COLLECTIONS.attendanceRecords)
+        .where("userId", "==", req.user!.uid)
+        .get(),
+    ]);
 
-    const breaks = todayRecord
-      ? (db
-          .prepare(
-            `SELECT id, start_at, end_at, duration_minutes
-             FROM attendance_breaks
-             WHERE attendance_id = ?
-             ORDER BY id ASC`
-          )
-          .all(todayRecord.id) as Array<{
-          id: number;
-          start_at: string;
-          end_at: string | null;
-          duration_minutes: number;
-        }>)
-      : [];
+    let todayRecord: Record<string, unknown> | null = null;
+    if (todaySnap.exists) {
+      const a = todaySnap.data() || {};
+      const breaksSnap = await db
+        .collection(COLLECTIONS.attendanceBreaks)
+        .where("attendanceId", "==", todaySnap.id)
+        .get();
 
-    const activeBreak = breaks.find((b) => !b.end_at) ?? null;
-    const completedBreakMinutes = breaks.reduce((acc, b) => acc + b.duration_minutes, 0);
-    const activeBreakMinutes = activeBreak
-      ? Math.max(0, Math.floor((now.getTime() - new Date(activeBreak.start_at).getTime()) / 60000))
-      : 0;
-    const totalBreakMinutes = completedBreakMinutes + activeBreakMinutes;
+      const breaks = breaksSnap.docs
+        .map((d) => {
+          const b = d.data() || {};
+          return {
+            id: d.id,
+            start_at: toIsoOrNull(b.startAt) || now.toISOString(),
+            end_at: toIsoOrNull(b.endAt),
+            duration_minutes: Number(b.durationMinutes || 0),
+          };
+        })
+        .sort((a, b) => a.start_at.localeCompare(b.start_at));
 
-    let liveWorkedMinutes = todayRecord?.total_minutes ?? 0;
-    if (todayRecord?.check_in_at && !todayRecord.check_out_at) {
-      const elapsed = Math.max(
-        0,
-        Math.floor((now.getTime() - new Date(todayRecord.check_in_at).getTime()) / 60000)
-      );
-      liveWorkedMinutes = Math.max(0, elapsed - totalBreakMinutes);
+      const activeBreak = breaks.find((b) => !b.end_at) ?? null;
+      const completedBreakMinutes = breaks.reduce((acc, b) => acc + b.duration_minutes, 0);
+      const activeBreakMinutes = activeBreak
+        ? Math.max(0, Math.floor((now.getTime() - new Date(activeBreak.start_at).getTime()) / 60000))
+        : 0;
+      const totalBreakMinutes = completedBreakMinutes + activeBreakMinutes;
+
+      const checkInAt = toIsoOrNull(a.checkInAt);
+      const checkOutAt = toIsoOrNull(a.checkOutAt);
+      let liveWorkedMinutes = Number(a.totalMinutes || 0);
+      if (checkInAt && !checkOutAt) {
+        const elapsed = Math.max(0, Math.floor((now.getTime() - new Date(checkInAt).getTime()) / 60000));
+        liveWorkedMinutes = Math.max(0, elapsed - totalBreakMinutes);
+      }
+
+      todayRecord = {
+        id: todaySnap.id,
+        work_date: String(a.workDate || today),
+        check_in_at: checkInAt,
+        check_out_at: checkOutAt,
+        status: String(a.status || "present"),
+        late_minutes: Number(a.lateMinutes || 0),
+        total_minutes: Number(a.totalMinutes || 0),
+        note: String(a.note || ""),
+        liveWorkedMinutes,
+        totalBreakMinutes,
+        activeBreak,
+        breaks,
+      };
     }
 
-    const history = db
-      .prepare(
-        `SELECT ar.id, ar.work_date, ar.check_in_at, ar.check_out_at, ar.status,
-                ar.late_minutes, ar.total_minutes, ar.note,
-                COALESCE((SELECT SUM(ab.duration_minutes) FROM attendance_breaks ab WHERE ab.attendance_id = ar.id), 0) as break_minutes
-         FROM attendance_records ar
-         WHERE ar.user_id = ?
-         ORDER BY ar.work_date DESC
-         LIMIT 15`
-      )
-      .all(req.user!.id);
+    // Fetch break minutes for history rows
+    const sortedHistoryDocs = [...historySnap.docs]
+      .sort((a, b) => String(b.data()?.workDate || "").localeCompare(String(a.data()?.workDate || "")))
+      .slice(0, 15);
+    const history = await Promise.all(
+      sortedHistoryDocs.map(async (d) => {
+        const a = d.data() || {};
+        const bSnap = await db
+          .collection(COLLECTIONS.attendanceBreaks)
+          .where("attendanceId", "==", d.id)
+          .get();
+        const breakMinutes = bSnap.docs.reduce((acc, bd) => acc + Number(bd.data()?.durationMinutes || 0), 0);
+        return {
+          id: d.id,
+          work_date: String(a.workDate || ""),
+          check_in_at: toIsoOrNull(a.checkInAt),
+          check_out_at: toIsoOrNull(a.checkOutAt),
+          status: String(a.status || "present"),
+          late_minutes: Number(a.lateMinutes || 0),
+          total_minutes: Number(a.totalMinutes || 0),
+          break_minutes: breakMinutes,
+          note: String(a.note || ""),
+        };
+      })
+    );
 
     const canViewAll = req.user!.permissions.has("attendance.view_all");
-    const teamToday = canViewAll
-      ? db
-          .prepare(
-            `SELECT u.id as user_id, ep.full_name, ep.designation, ep.employee_code,
-                    COALESCE(d.name, 'Unassigned') as department_name,
-                    ar.id as record_id, ar.status, ar.check_in_at, ar.check_out_at, ar.late_minutes, ar.total_minutes
-             FROM users u
-             JOIN employee_profiles ep ON ep.user_id = u.id
-             LEFT JOIN departments d ON d.id = ep.department_id
-             LEFT JOIN attendance_records ar ON ar.user_id = u.id AND ar.work_date = ?
-             WHERE u.is_active = 1
-             ORDER BY ep.employee_code ASC`
-          )
-          .all(today)
-      : null;
+    let teamToday: Array<Record<string, unknown>> | null = null;
+    if (canViewAll) {
+      const [usersSnap, deptsSnap, attAllSnap] = await Promise.all([
+        db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+        db.collection(COLLECTIONS.departments).get(),
+        db.collection(COLLECTIONS.attendanceRecords).where("workDate", "==", today).get(),
+      ]);
+      const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+      const profiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        usersSnap.docs.map((d) => d.id)
+      );
+      const attByUid = new Map(attAllSnap.docs.map((d) => [String(d.data()?.userId || ""), { id: d.id, ...(d.data() || {}) }]));
+
+      teamToday = usersSnap.docs
+        .map((uDoc) => {
+          const p = profiles.get(uDoc.id) || {};
+          const att = attByUid.get(uDoc.id) as Record<string, unknown> | undefined;
+          const deptId = p.departmentId ? String(p.departmentId) : "";
+          return {
+            user_id: uDoc.id,
+            full_name: String(p.fullName || uDoc.data()?.displayName || ""),
+            designation: String(p.designation || ""),
+            employee_code: String(p.employeeCode || ""),
+            department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+            record_id: att ? String(att.id) : null,
+            status: att ? String(att.status || "present") : null,
+            check_in_at: att ? toIsoOrNull(att.checkInAt) : null,
+            check_out_at: att ? toIsoOrNull(att.checkOutAt) : null,
+            late_minutes: att ? Number(att.lateMinutes || 0) : null,
+            total_minutes: att ? Number(att.totalMinutes || 0) : null,
+          };
+        })
+        .sort((a, b) => String(a.employee_code).localeCompare(String(b.employee_code)));
+    }
 
     res.json({
       serverNow: now.toISOString(),
       today,
-      shiftConfig: {
-        startHour: getSettingInt(db, "work_start_hour", 10),
-        startMinute: getSettingInt(db, "work_start_minute", 0),
-        graceMinutes: getSettingInt(db, "late_grace_minutes", 15),
-      },
-      todayRecord: todayRecord
-        ? {
-            ...todayRecord,
-            liveWorkedMinutes,
-            totalBreakMinutes,
-            activeBreak,
-            breaks,
-          }
-        : null,
+      shiftConfig: { startHour, startMinute, graceMinutes },
+      todayRecord,
       history,
       teamToday,
       canEditAny: req.user!.permissions.has("attendance.edit_any"),
     });
   });
 
-  router.post("/check-in", requirePermission("attendance.self"), (req, res) => {
+  // Check in (transactional — prevents concurrent duplicate check-ins)
+  router.post("/check-in", requirePermission("attendance.self"), async (req, res) => {
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
+    const today = getBusinessDate(now);
+    const attRef = db.collection(COLLECTIONS.attendanceRecords).doc(`${req.user!.uid}_${today}`);
 
-    const existing = db
-      .prepare(`SELECT id, check_in_at, check_out_at FROM attendance_records WHERE user_id = ? AND work_date = ?`)
-      .get(req.user!.id, today) as
-      | { id: number; check_in_at: string | null; check_out_at: string | null }
-      | undefined;
+    const [startHour, startMinute, graceMinutes] = await Promise.all([
+      getSettingInt(db, "work_start_hour", 10),
+      getSettingInt(db, "work_start_minute", 0),
+      getSettingInt(db, "late_grace_minutes", 15),
+    ]);
+    const { lateMinutes, status } = computeLateMinutes(now, startHour, startMinute, graceMinutes);
 
-    if (existing?.check_in_at) {
-      res.status(409).json({ error: "You have already checked in today." });
-      return;
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(attRef);
+        if (snap.exists && snap.data()?.checkInAt) {
+          throw new Error("ALREADY_CHECKED_IN");
+        }
+        if (snap.exists) {
+          tx.update(attRef, {
+            checkInAt: now,
+            status,
+            lateMinutes,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          tx.set(attRef, {
+            userId: req.user!.uid,
+            workDate: today,
+            checkInAt: now,
+            checkOutAt: null,
+            status,
+            lateMinutes,
+            totalMinutes: 0,
+            note: "",
+            correctedBy: null,
+            activeBreakId: null,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "ALREADY_CHECKED_IN") {
+        res.status(409).json({ error: "You have already checked in today." });
+        return;
+      }
+      throw err;
     }
 
-    const startHour = getSettingInt(db, "work_start_hour", 10);
-    const startMinute = getSettingInt(db, "work_start_minute", 0);
-    const graceMinutes = getSettingInt(db, "late_grace_minutes", 15);
-
-    const shiftStart = new Date(now);
-    shiftStart.setHours(startHour, startMinute, 0, 0);
-    const diffMinutes = Math.floor((now.getTime() - shiftStart.getTime()) / 60000);
-    const isLate = diffMinutes > graceMinutes;
-    const lateMinutes = isLate ? diffMinutes : 0;
-    const status = isLate ? "late" : "present";
-
-    if (existing) {
-      db.prepare(
-        `UPDATE attendance_records
-         SET check_in_at = ?, status = ?, late_minutes = ?, updated_at = datetime('now')
-         WHERE id = ?`
-      ).run(now.toISOString(), status, lateMinutes, existing.id);
-    } else {
-      db.prepare(
-        `INSERT INTO attendance_records (user_id, work_date, check_in_at, status, late_minutes, total_minutes, is_demo)
-         VALUES (?, ?, ?, ?, ?, 0, 0)`
-      ).run(req.user!.id, today, now.toISOString(), status, lateMinutes);
-    }
-
-    logAudit(db, req.user!.id, "attendance.check_in", "attendance", today, {
+    await logAudit(db, req.user!.uid, "attendance.check_in", "attendance", attRef.id, {
       status,
       lateMinutes,
     });
@@ -183,129 +231,153 @@ export function createAttendanceRouter(db: DatabaseSync): Router {
     });
   });
 
-  // Start break (server timestamp)
-  router.post("/break/start", requirePermission("attendance.self"), (req, res) => {
+  // Start break (transactional — prevents overlapping breaks)
+  router.post("/break/start", requirePermission("attendance.self"), async (req, res) => {
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
+    const today = getBusinessDate(now);
+    const attRef = db.collection(COLLECTIONS.attendanceRecords).doc(`${req.user!.uid}_${today}`);
+    const breakRef = db.collection(COLLECTIONS.attendanceBreaks).doc();
 
-    const existing = db
-      .prepare(`SELECT id, check_in_at, check_out_at FROM attendance_records WHERE user_id = ? AND work_date = ?`)
-      .get(req.user!.id, today) as
-      | { id: number; check_in_at: string | null; check_out_at: string | null }
-      | undefined;
-
-    if (!existing?.check_in_at || existing.check_out_at) {
-      res.status(400).json({ error: "You must be actively checked in to start a break." });
-      return;
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(attRef);
+        if (!snap.exists || !snap.data()?.checkInAt || snap.data()?.checkOutAt) {
+          throw new Error("NOT_CHECKED_IN");
+        }
+        if (snap.data()?.activeBreakId) {
+          throw new Error("BREAK_ALREADY_OPEN");
+        }
+        tx.set(breakRef, {
+          attendanceId: attRef.id,
+          userId: req.user!.uid,
+          startAt: now,
+          endAt: null,
+          durationMinutes: 0,
+        });
+        tx.update(attRef, {
+          activeBreakId: breakRef.id,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "NOT_CHECKED_IN") {
+        res.status(400).json({ error: "You must be actively checked in to start a break." });
+        return;
+      }
+      if (err instanceof Error && err.message === "BREAK_ALREADY_OPEN") {
+        res.status(409).json({ error: "A break is already in progress." });
+        return;
+      }
+      throw err;
     }
 
-    const openBreak = db
-      .prepare(`SELECT id FROM attendance_breaks WHERE attendance_id = ? AND end_at IS NULL`)
-      .get(existing.id);
-    if (openBreak) {
-      res.status(409).json({ error: "A break is already in progress." });
-      return;
-    }
-
-    const insert = db
-      .prepare(`INSERT INTO attendance_breaks (attendance_id, start_at) VALUES (?, ?)`)
-      .run(existing.id, now.toISOString());
-
-    res.json({ ok: true, id: Number(insert.lastInsertRowid), startAt: now.toISOString() });
+    res.json({ ok: true, id: breakRef.id, startAt: now.toISOString() });
   });
 
-  // End break (server timestamp)
-  router.post("/break/end", requirePermission("attendance.self"), (req, res) => {
+  // End break (transactional)
+  router.post("/break/end", requirePermission("attendance.self"), async (req, res) => {
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
+    const today = getBusinessDate(now);
+    const attRef = db.collection(COLLECTIONS.attendanceRecords).doc(`${req.user!.uid}_${today}`);
 
-    const existing = db
-      .prepare(`SELECT id FROM attendance_records WHERE user_id = ? AND work_date = ?`)
-      .get(req.user!.id, today) as { id: number } | undefined;
-
-    if (!existing) {
-      res.status(400).json({ error: "No attendance session found for today." });
-      return;
+    let durationMinutes = 0;
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(attRef);
+        if (!snap.exists) throw new Error("NO_SESSION");
+        const activeBreakId = snap.data()?.activeBreakId;
+        if (!activeBreakId || typeof activeBreakId !== "string") {
+          throw new Error("NO_OPEN_BREAK");
+        }
+        const breakRef = db.collection(COLLECTIONS.attendanceBreaks).doc(activeBreakId);
+        const breakSnap = await tx.get(breakRef);
+        if (!breakSnap.exists || breakSnap.data()?.endAt) {
+          tx.update(attRef, { activeBreakId: null, updatedAt: serverTimestamp() });
+          throw new Error("NO_OPEN_BREAK");
+        }
+        const startIso = toIsoOrNull(breakSnap.data()?.startAt) || now.toISOString();
+        durationMinutes = Math.max(1, Math.floor((now.getTime() - new Date(startIso).getTime()) / 60000));
+        tx.update(breakRef, {
+          endAt: now,
+          durationMinutes,
+        });
+        tx.update(attRef, {
+          activeBreakId: null,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "NO_SESSION") {
+        res.status(400).json({ error: "No attendance session found for today." });
+        return;
+      }
+      if (err instanceof Error && err.message === "NO_OPEN_BREAK") {
+        res.status(400).json({ error: "No active break found." });
+        return;
+      }
+      throw err;
     }
-
-    const openBreak = db
-      .prepare(`SELECT id, start_at FROM attendance_breaks WHERE attendance_id = ? AND end_at IS NULL`)
-      .get(existing.id) as { id: number; start_at: string } | undefined;
-
-    if (!openBreak) {
-      res.status(400).json({ error: "No active break found." });
-      return;
-    }
-
-    const durationMinutes = Math.max(
-      1,
-      Math.floor((now.getTime() - new Date(openBreak.start_at).getTime()) / 60000)
-    );
-
-    db.prepare(`UPDATE attendance_breaks SET end_at = ?, duration_minutes = ? WHERE id = ?`).run(
-      now.toISOString(),
-      durationMinutes,
-      openBreak.id
-    );
 
     res.json({ ok: true, endAt: now.toISOString(), durationMinutes });
   });
 
-  router.post("/check-out", requirePermission("attendance.self"), (req, res) => {
+  // Check out (transactional — closes open break and calculates net worked minutes)
+  router.post("/check-out", requirePermission("attendance.self"), async (req, res) => {
     const now = new Date();
-    const today = now.toISOString().slice(0, 10);
+    const today = getBusinessDate(now);
+    const attRef = db.collection(COLLECTIONS.attendanceRecords).doc(`${req.user!.uid}_${today}`);
 
-    const existing = db
-      .prepare(`SELECT id, check_in_at, check_out_at FROM attendance_records WHERE user_id = ? AND work_date = ?`)
-      .get(req.user!.id, today) as
-      | { id: number; check_in_at: string | null; check_out_at: string | null }
-      | undefined;
+    let totalMinutes = 0;
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(attRef);
+        if (!snap.exists || !snap.data()?.checkInAt) {
+          throw new Error("NO_CHECK_IN");
+        }
+        if (snap.data()?.checkOutAt) {
+          throw new Error("ALREADY_CHECKED_OUT");
+        }
 
-    if (!existing || !existing.check_in_at) {
-      res.status(400).json({ error: "No active check-in found for today." });
-      return;
+        const breaksSnap = await tx.get(
+          db.collection(COLLECTIONS.attendanceBreaks).where("attendanceId", "==", attRef.id)
+        );
+        let totalBreakMinutes = 0;
+        for (const bDoc of breaksSnap.docs) {
+          const b = bDoc.data() || {};
+          if (!b.endAt) {
+            const startIso = toIsoOrNull(b.startAt) || now.toISOString();
+            const dur = Math.max(1, Math.floor((now.getTime() - new Date(startIso).getTime()) / 60000));
+            tx.update(bDoc.ref, { endAt: now, durationMinutes: dur });
+            totalBreakMinutes += dur;
+          } else {
+            totalBreakMinutes += Number(b.durationMinutes || 0);
+          }
+        }
+
+        const checkInIso = toIsoOrNull(snap.data()?.checkInAt) || now.toISOString();
+        const grossMinutes = Math.max(0, Math.floor((now.getTime() - new Date(checkInIso).getTime()) / 60000));
+        totalMinutes = Math.max(0, grossMinutes - totalBreakMinutes);
+
+        tx.update(attRef, {
+          checkOutAt: now,
+          totalMinutes,
+          activeBreakId: null,
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "NO_CHECK_IN") {
+        res.status(400).json({ error: "No active check-in found for today." });
+        return;
+      }
+      if (err instanceof Error && err.message === "ALREADY_CHECKED_OUT") {
+        res.status(409).json({ error: "You have already checked out for today." });
+        return;
+      }
+      throw err;
     }
 
-    if (existing.check_out_at) {
-      res.status(409).json({ error: "You have already checked out for today." });
-      return;
-    }
-
-    // Automatically close any open break on check-out
-    const openBreak = db
-      .prepare(`SELECT id, start_at FROM attendance_breaks WHERE attendance_id = ? AND end_at IS NULL`)
-      .get(existing.id) as { id: number; start_at: string } | undefined;
-    if (openBreak) {
-      const breakDur = Math.max(
-        1,
-        Math.floor((now.getTime() - new Date(openBreak.start_at).getTime()) / 60000)
-      );
-      db.prepare(`UPDATE attendance_breaks SET end_at = ?, duration_minutes = ? WHERE id = ?`).run(
-        now.toISOString(),
-        breakDur,
-        openBreak.id
-      );
-    }
-
-    const breakSumRow = db
-      .prepare(
-        `SELECT COALESCE(SUM(duration_minutes), 0) as total_break FROM attendance_breaks WHERE attendance_id = ?`
-      )
-      .get(existing.id) as { total_break: number };
-
-    const grossMinutes = Math.max(
-      0,
-      Math.floor((now.getTime() - new Date(existing.check_in_at).getTime()) / 60000)
-    );
-    const totalMinutes = Math.max(0, grossMinutes - breakSumRow.total_break);
-
-    db.prepare(
-      `UPDATE attendance_records
-       SET check_out_at = ?, total_minutes = ?, updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(now.toISOString(), totalMinutes, existing.id);
-
-    logAudit(db, req.user!.id, "attendance.check_out", "attendance", existing.id, {
+    await logAudit(db, req.user!.uid, "attendance.check_out", "attendance", attRef.id, {
       totalMinutes,
     });
 
@@ -317,49 +389,47 @@ export function createAttendanceRouter(db: DatabaseSync): Router {
     });
   });
 
-  // Strict server-side RBAC: only Admin with attendance.edit_any can correct attendance records
-  router.patch("/:id", requirePermission("attendance.edit_any"), (req, res) => {
-    const id = Number(req.params.id);
+  // Admin correction (attendance.edit_any)
+  router.patch("/:id", requirePermission("attendance.edit_any"), async (req, res) => {
+    const id = String(req.params.id);
     const parsed = editAttendanceSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid attendance correction payload" });
+      res.status(400).json({ error: "Invalid attendance correction payload." });
       return;
     }
 
-    const row = db
-      .prepare(`SELECT id, check_in_at, check_out_at FROM attendance_records WHERE id = ?`)
-      .get(id) as
-      | { id: number; check_in_at: string | null; check_out_at: string | null }
-      | undefined;
-    if (!row) {
-      res.status(404).json({ error: "Attendance record not found" });
+    const attRef = db.collection(COLLECTIONS.attendanceRecords).doc(id);
+    const snap = await attRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Attendance record not found." });
       return;
     }
 
+    const curr = snap.data() || {};
     const d = parsed.data;
-    const nextIn = d.checkInAt !== undefined ? d.checkInAt : row.check_in_at;
-    const nextOut = d.checkOutAt !== undefined ? d.checkOutAt : row.check_out_at;
-    let totalMinutes = 0;
-    if (nextIn && nextOut) {
+    const nextInIso = d.checkInAt !== undefined ? d.checkInAt : toIsoOrNull(curr.checkInAt);
+    const nextOutIso = d.checkOutAt !== undefined ? d.checkOutAt : toIsoOrNull(curr.checkOutAt);
+
+    let totalMinutes = Number(curr.totalMinutes || 0);
+    if (nextInIso && nextOutIso) {
       totalMinutes = Math.max(
         0,
-        Math.floor((new Date(nextOut).getTime() - new Date(nextIn).getTime()) / 60000)
+        Math.floor((new Date(nextOutIso).getTime() - new Date(nextInIso).getTime()) / 60000)
       );
     }
 
-    db.prepare(
-      `UPDATE attendance_records
-       SET status = COALESCE(?, status),
-           check_in_at = ?,
-           check_out_at = ?,
-           total_minutes = ?,
-           note = COALESCE(?, note),
-           corrected_by = ?,
-           updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(d.status ?? null, nextIn, nextOut, totalMinutes, d.note ?? null, req.user!.id, id);
+    const updates: Record<string, unknown> = {
+      totalMinutes,
+      correctedBy: req.user!.uid,
+      updatedAt: serverTimestamp(),
+    };
+    if (d.status !== undefined) updates.status = d.status;
+    if (d.checkInAt !== undefined) updates.checkInAt = d.checkInAt ? new Date(d.checkInAt) : null;
+    if (d.checkOutAt !== undefined) updates.checkOutAt = d.checkOutAt ? new Date(d.checkOutAt) : null;
+    if (d.note !== undefined) updates.note = d.note;
 
-    logAudit(db, req.user!.id, "attendance.corrected", "attendance", id, d);
+    await attRef.update(updates);
+    await logAudit(db, req.user!.uid, "attendance.corrected", "attendance", id, d);
     res.json({ ok: true });
   });
 

@@ -4,16 +4,31 @@ node_modules/
 # Build output
 dist/
 
-# Local SQLite database and uploads
+# Local SQLite database, uploads, and backups
 data/
+backups/
 *.db
 *.db-shm
 *.db-wal
 
-# Environment variables
+# Environment variables and private Firebase credentials
 .env
 .env.*
+new.env
 !.env.example
+credentials/
+*service-account*.json
+firebase-adminsdk-*.json
+google-services.json
+GoogleService-Info.plist
+
+# Firebase CLI / emulator artifacts
+.firebase/
+firebase-debug.log
+firestore-debug.log
+ui-debug.log
+pubsub-debug.log
+emulator-data/
 
 # Logs and OS files
 *.log

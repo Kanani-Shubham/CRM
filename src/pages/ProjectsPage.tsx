@@ -18,7 +18,7 @@ import { useToast } from "@/context/ToastContext";
 import { apiRequest, formatDateReadable } from "@/lib/api";
 
 interface ProjectItem {
-  id: number;
+  id: string;
   name: string;
   client_name: string;
   isInternal: boolean;
@@ -30,7 +30,7 @@ interface ProjectItem {
   total_tasks: number;
   completed_tasks: number;
   progressPercent: number;
-  members: Array<{ user_id: number; full_name: string }>;
+  members: Array<{ user_id: string; full_name: string }>;
 }
 
 const STATUS_TONE: Record<string, BadgeTone> = {
@@ -43,7 +43,7 @@ const STATUS_TONE: Record<string, BadgeTone> = {
 export function ProjectsPage() {
   const { pushToast } = useToast();
   const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [staff, setStaff] = useState<Array<{ id: number; full_name: string; designation: string }>>([]);
+  const [staff, setStaff] = useState<Array<{ id: string; full_name: string; designation: string }>>([]);
   const [canManage, setCanManage] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -56,14 +56,14 @@ export function ProjectsPage() {
     startDate: new Date().toISOString().slice(0, 10),
     deadline: new Date(Date.now() + 14 * 86400000).toISOString().slice(0, 10),
     description: "",
-    memberIds: [] as number[],
+    memberIds: [] as string[],
   });
 
   const load = useCallback(async () => {
     try {
       const res = await apiRequest<{
         projects: ProjectItem[];
-        staff: Array<{ id: number; full_name: string; designation: string }>;
+        staff: Array<{ id: string; full_name: string; designation: string }>;
         canManage: boolean;
       }>("/api/projects");
       setProjects(res.projects);
@@ -80,7 +80,7 @@ export function ProjectsPage() {
     void load();
   }, [load]);
 
-  const toggleMember = (uid: number) => {
+  const toggleMember = (uid: string) => {
     setForm((prev) => ({
       ...prev,
       memberIds: prev.memberIds.includes(uid)

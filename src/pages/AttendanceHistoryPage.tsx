@@ -6,9 +6,9 @@ import { apiRequest, formatDateReadable, formatMinutesAsHours, formatTimeShort }
 
 interface HistoryResponse {
   month: string;
-  targetUserId: number;
+  targetUserId: string;
   records: Array<{
-    id: number;
+    id: string;
     work_date: string;
     check_in_at: string | null;
     check_out_at: string | null;
@@ -25,7 +25,7 @@ interface HistoryResponse {
     onLeave: number;
     totalMinutes: number;
   };
-  employees: Array<{ id: number; full_name: string; employee_code: string; designation: string }>;
+  employees: Array<{ id: string; full_name: string; employee_code: string; designation: string }>;
   canViewAll: boolean;
 }
 

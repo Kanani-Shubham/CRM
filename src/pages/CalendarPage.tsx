@@ -5,10 +5,10 @@ import { useToast } from "@/context/ToastContext";
 import { apiRequest, formatDateReadable } from "@/lib/api";
 
 interface CalendarPayload {
-  holidays: Array<{ id: number; title: string; holiday_date: string; type: string; description: string }>;
-  approvedLeaves: Array<{ id: number; start_date: string; end_date: string; leave_type: string; full_name: string }>;
-  projectDeadlines: Array<{ id: number; name: string; client_name: string; deadline: string }>;
-  events: Array<{ id: number; title: string; event_date: string; event_time: string; category: string; description: string }>;
+  holidays: Array<{ id: string; title: string; holiday_date: string; type: string; description: string }>;
+  approvedLeaves: Array<{ id: string; start_date: string; end_date: string; leave_type: string; full_name: string }>;
+  projectDeadlines: Array<{ id: string; name: string; client_name: string; deadline: string }>;
+  events: Array<{ id: string; title: string; event_date: string; event_time: string; category: string; description: string }>;
   canManage: boolean;
 }
 
@@ -203,31 +203,39 @@ export function CalendarPage() {
                 <h2 className="text-[16px] font-semibold">Upcoming Holidays</h2>
               </div>
               <div className="space-y-2.5">
-                {data.holidays.map((h) => (
-                  <div key={h.id} className="rounded-xl border border-[var(--gs-border)] p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="text-[13px] font-medium">{h.title}</p>
-                      <Badge tone="sage">{formatDateReadable(h.holiday_date)}</Badge>
+                {data.holidays.length === 0 ? (
+                  <p className="text-[12.5px] text-[var(--gs-muted)] py-2">No holidays scheduled.</p>
+                ) : (
+                  data.holidays.map((h) => (
+                    <div key={h.id} className="rounded-xl border border-[var(--gs-border)] p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[13px] font-medium">{h.title}</p>
+                        <Badge tone="sage">{formatDateReadable(h.holiday_date)}</Badge>
+                      </div>
+                      {h.description && (
+                        <p className="mt-1 text-[12px] text-[var(--gs-muted)]">{h.description}</p>
+                      )}
                     </div>
-                    {h.description && (
-                      <p className="mt-1 text-[12px] text-[var(--gs-muted)]">{h.description}</p>
-                    )}
-                  </div>
-                ))}
+                  ))
+                )}
               </div>
             </Card>
 
             <Card>
               <h2 className="mb-3 text-[16px] font-semibold">Team Events</h2>
               <div className="space-y-2.5">
-                {data.events.map((ev) => (
-                  <div key={ev.id} className="rounded-xl border border-[var(--gs-border)] p-3">
-                    <p className="text-[13px] font-medium">{ev.title}</p>
-                    <p className="mt-0.5 text-[12px] text-[var(--gs-muted)]">
-                      {formatDateReadable(ev.event_date)} {ev.event_time && `· ${ev.event_time}`}
-                    </p>
-                  </div>
-                ))}
+                {data.events.length === 0 ? (
+                  <p className="text-[12.5px] text-[var(--gs-muted)] py-2">No team events scheduled.</p>
+                ) : (
+                  data.events.map((ev) => (
+                    <div key={ev.id} className="rounded-xl border border-[var(--gs-border)] p-3">
+                      <p className="text-[13px] font-medium">{ev.title}</p>
+                      <p className="mt-0.5 text-[12px] text-[var(--gs-muted)]">
+                        {formatDateReadable(ev.event_date)} {ev.event_time && `· ${ev.event_time}`}
+                      </p>
+                    </div>
+                  ))
+                )}
               </div>
             </Card>
           </div>

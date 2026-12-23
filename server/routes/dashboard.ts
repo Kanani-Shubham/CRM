@@ -1,63 +1,97 @@
-import type { DatabaseSync } from "node:sqlite";
 import { Router } from "express";
-import { requireAuth } from "../auth.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { COLLECTIONS, getBusinessDate, getDocsByIds, toIsoOrNull, toIsoString } from "../firebase/firestore.js";
+import { requireAuth } from "../middleware/firebaseAuth.js";
 
-function todayIsoDate(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-export function createDashboardRouter(db: DatabaseSync): Router {
+export function createDashboardRouter(services: FirebaseAdminServices): Router {
   const router = Router();
+  const { db } = services;
 
-  router.get("/", requireAuth, (req, res) => {
+  router.get("/", requireAuth, async (req, res) => {
     const user = req.user!;
-    const today = todayIsoDate();
+    const now = new Date();
+    const today = getBusinessDate(now);
 
-    const todayAttendance = db
-      .prepare(
-        `SELECT id, work_date, check_in_at, check_out_at, status, late_minutes, total_minutes
-         FROM attendance_records
-         WHERE user_id = ? AND work_date = ?`
-      )
-      .get(user.id, today) as
-      | {
-          id: number;
-          work_date: string;
-          check_in_at: string | null;
-          check_out_at: string | null;
-          status: string;
-          late_minutes: number;
-          total_minutes: number;
+    const attDocId = `${user.uid}_${today}`;
+    const [attSnap, myTasksSnap, myMembersSnap, annSnap, holSnap] = await Promise.all([
+      db.collection(COLLECTIONS.attendanceRecords).doc(attDocId).get(),
+      db.collection(COLLECTIONS.tasks).where("assigneeId", "==", user.uid).get(),
+      db.collection(COLLECTIONS.projectMembers).where("userId", "==", user.uid).get(),
+      db.collection(COLLECTIONS.announcements).get(),
+      db.collection(COLLECTIONS.holidays).where("holidayDate", ">=", today).orderBy("holidayDate", "asc").limit(4).get(),
+    ]);
+
+    let todayAttendance: Record<string, unknown> | null = null;
+    if (attSnap.exists) {
+      const a = attSnap.data() || {};
+      const checkInAt = toIsoOrNull(a.checkInAt);
+      const checkOutAt = toIsoOrNull(a.checkOutAt);
+      let liveMinutesToday = Number(a.totalMinutes || 0);
+      if (checkInAt && !checkOutAt) {
+        const breaksSnap = await db
+          .collection(COLLECTIONS.attendanceBreaks)
+          .where("attendanceId", "==", attSnap.id)
+          .get();
+        let breakMinutes = 0;
+        for (const bDoc of breaksSnap.docs) {
+          const b = bDoc.data() || {};
+          const bEnd = toIsoOrNull(b.endAt);
+          if (bEnd) {
+            breakMinutes += Number(b.durationMinutes || 0);
+          } else {
+            const bStart = toIsoOrNull(b.startAt);
+            if (bStart) {
+              breakMinutes += Math.max(0, Math.floor((now.getTime() - new Date(bStart).getTime()) / 60000));
+            }
+          }
         }
-      | undefined;
-
-    // Calculate live working minutes if checked in and not yet checked out
-    let liveMinutesToday = todayAttendance?.total_minutes ?? 0;
-    if (todayAttendance?.check_in_at && !todayAttendance.check_out_at) {
-      const diffMs = Date.now() - new Date(todayAttendance.check_in_at).getTime();
-      liveMinutesToday = Math.max(0, Math.floor(diffMs / 60000));
+        const elapsed = Math.max(0, Math.floor((now.getTime() - new Date(checkInAt).getTime()) / 60000));
+        liveMinutesToday = Math.max(0, elapsed - breakMinutes);
+      }
+      todayAttendance = {
+        id: attSnap.id,
+        work_date: String(a.workDate || today),
+        check_in_at: checkInAt,
+        check_out_at: checkOutAt,
+        status: String(a.status || "present"),
+        late_minutes: Number(a.lateMinutes || 0),
+        total_minutes: Number(a.totalMinutes || 0),
+        liveMinutesToday,
+      };
     }
 
-    const myTasks = db
-      .prepare(
-        `SELECT t.id, t.title, t.priority, t.status, t.due_date, t.aspect_ratio, t.export_format,
-                p.id as project_id, p.name as project_name
-         FROM tasks t
-         LEFT JOIN projects p ON p.id = t.project_id
-         WHERE t.assignee_id = ?
-         ORDER BY CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END, t.due_date ASC, t.id DESC`
-      )
-      .all(user.id) as Array<{
-      id: number;
-      title: string;
-      priority: string;
-      status: string;
-      due_date: string | null;
-      aspect_ratio: string;
-      export_format: string;
-      project_id: number | null;
-      project_name: string | null;
-    }>;
+    // Collect project names for user's tasks & assigned projects
+    const myTaskProjectIds = myTasksSnap.docs
+      .map((d) => String(d.data()?.projectId || ""))
+      .filter(Boolean);
+    const assignedProjectIds = myMembersSnap.docs
+      .map((d) => String(d.data()?.projectId || ""))
+      .filter(Boolean);
+    const allNeededProjectIds = Array.from(new Set([...myTaskProjectIds, ...assignedProjectIds]));
+    const projectMap = await getDocsByIds(db, COLLECTIONS.projects, allNeededProjectIds);
+
+    const myTasks = myTasksSnap.docs
+      .map((d) => {
+        const t = d.data() || {};
+        const projId = t.projectId ? String(t.projectId) : null;
+        const proj = projId ? projectMap.get(projId) : undefined;
+        return {
+          id: d.id,
+          title: String(t.title || ""),
+          priority: String(t.priority || "medium"),
+          status: String(t.status || "todo"),
+          due_date: t.dueDate ? String(t.dueDate) : null,
+          aspect_ratio: String(t.aspectRatio || ""),
+          export_format: String(t.exportFormat || ""),
+          project_id: projId,
+          project_name: proj ? String(proj.name || "") : null,
+        };
+      })
+      .sort((a, b) => {
+        if (!a.due_date && b.due_date) return 1;
+        if (a.due_date && !b.due_date) return -1;
+        return (a.due_date || "").localeCompare(b.due_date || "");
+      });
 
     const tasksDueToday = myTasks.filter((t) => t.status !== "completed" && t.due_date === today);
     const pendingTasks = myTasks.filter((t) => t.status !== "completed");
@@ -65,65 +99,77 @@ export function createDashboardRouter(db: DatabaseSync): Router {
       .filter((t) => t.status !== "completed" && t.due_date && t.due_date >= today)
       .slice(0, 5);
 
-    const assignedProjects = db
-      .prepare(
-        `SELECT p.id, p.name, p.client_name, p.is_internal, p.status, p.start_date, p.deadline,
-                COUNT(t.id) as total_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks
-         FROM projects p
-         JOIN project_members pm ON pm.project_id = p.id
-         LEFT JOIN tasks t ON t.project_id = p.id
-         WHERE pm.user_id = ?
-         GROUP BY p.id
-         ORDER BY p.deadline ASC`
-      )
-      .all(user.id) as Array<{
-      id: number;
-      name: string;
-      client_name: string;
-      is_internal: number;
-      status: string;
-      start_date: string;
-      deadline: string;
-      total_tasks: number;
-      completed_tasks: number;
-    }>;
+    // Compute task progress for assigned projects
+    const assignedProjects = await Promise.all(
+      assignedProjectIds.map(async (pid) => {
+        const p = projectMap.get(pid);
+        if (!p) return null;
+        const projTasksSnap = await db
+          .collection(COLLECTIONS.tasks)
+          .where("projectId", "==", pid)
+          .select("status")
+          .get();
+        const total = projTasksSnap.size;
+        const completed = projTasksSnap.docs.filter((d) => d.data()?.status === "completed").length;
+        return {
+          id: pid,
+          name: String(p.name || ""),
+          client_name: String(p.clientName || ""),
+          is_internal: p.isInternal ? 1 : 0,
+          status: String(p.status || "active"),
+          start_date: String(p.startDate || ""),
+          deadline: String(p.deadline || ""),
+          total_tasks: total,
+          completed_tasks: completed,
+          progressPercent: total > 0 ? Math.round((completed / total) * 100) : 0,
+        };
+      })
+    );
 
-    const formattedAssignedProjects = assignedProjects.map((p) => ({
-      ...p,
-      progressPercent: p.total_tasks > 0 ? Math.round((p.completed_tasks / p.total_tasks) * 100) : 0,
-    }));
+    const formattedAssignedProjects = assignedProjects
+      .filter((p): p is NonNullable<typeof p> => Boolean(p))
+      .sort((a, b) => a.deadline.localeCompare(b.deadline));
 
-    const recentAnnouncements = db
-      .prepare(
-        `SELECT a.id, a.title, a.body, a.category, a.is_pinned, a.created_at,
-                ep.full_name as author_name, ep.designation as author_designation
-         FROM announcements a
-         LEFT JOIN employee_profiles ep ON ep.user_id = a.author_id
-         ORDER BY a.is_pinned DESC, a.created_at DESC
-         LIMIT 4`
-      )
-      .all();
+    const sortedAnnDocs = [...annSnap.docs]
+      .sort((a, b) => {
+        const ap = a.data()?.isPinned ? 1 : 0;
+        const bp = b.data()?.isPinned ? 1 : 0;
+        if (ap !== bp) return bp - ap;
+        return toIsoString(b.data()?.createdAt).localeCompare(toIsoString(a.data()?.createdAt));
+      })
+      .slice(0, 4);
+    const authorIds = sortedAnnDocs.map((d) => String(d.data()?.authorId || "")).filter(Boolean);
+    const authorProfiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, authorIds);
+    const recentAnnouncements = sortedAnnDocs.map((d) => {
+      const a = d.data() || {};
+      const author = a.authorId ? authorProfiles.get(String(a.authorId)) : undefined;
+      return {
+        id: d.id,
+        title: String(a.title || ""),
+        body: String(a.body || ""),
+        category: String(a.category || "company"),
+        is_pinned: a.isPinned ? 1 : 0,
+        created_at: toIsoString(a.createdAt),
+        author_name: author ? String(author.fullName || "") : null,
+        author_designation: author ? String(author.designation || "") : null,
+      };
+    });
 
-    const upcomingHolidays = db
-      .prepare(
-        `SELECT id, title, holiday_date, type, description
-         FROM holidays
-         WHERE holiday_date >= ?
-         ORDER BY holiday_date ASC
-         LIMIT 4`
-      )
-      .all(today);
+    const upcomingHolidays = holSnap.docs.map((d) => {
+      const h = d.data() || {};
+      return {
+        id: d.id,
+        title: String(h.title || ""),
+        holiday_date: String(h.holidayDate || ""),
+        type: String(h.type || "company"),
+        description: String(h.description || ""),
+      };
+    });
 
     const personal = {
       today,
-      serverNow: new Date().toISOString(),
-      attendance: todayAttendance
-        ? {
-            ...todayAttendance,
-            liveMinutesToday,
-          }
-        : null,
+      serverNow: now.toISOString(),
+      attendance: todayAttendance,
       tasksDueToday,
       pendingTasks,
       upcomingDeadlines,
@@ -137,41 +183,49 @@ export function createDashboardRouter(db: DatabaseSync): Router {
       return;
     }
 
-    // Manager / Admin overview (permission-gated)
-    const activeEmployees = db
-      .prepare(
-        `SELECT u.id, ep.full_name, ep.designation, ep.employee_code, ep.employment_status,
-                COALESCE(d.name, 'Unassigned') as department_name
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         WHERE u.is_active = 1
-         ORDER BY ep.employee_code ASC`
-      )
-      .all() as Array<{
-      id: number;
-      full_name: string;
-      designation: string;
-      employee_code: string;
-      employment_status: string;
-      department_name: string;
-    }>;
+    // Manager / Admin overview computed purely from real Firestore records
+    const [
+      approvedUsersSnap,
+      pendingUsersSnap,
+      todayAttAllSnap,
+      allTasksSnap,
+      allProjectsSnap,
+      pendingLeavesSnap,
+      recentAuditSnap,
+      deptsSnap,
+    ] = await Promise.all([
+      db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.users).where("accountStatus", "==", "pending").count().get(),
+      db.collection(COLLECTIONS.attendanceRecords).where("workDate", "==", today).get(),
+      db.collection(COLLECTIONS.tasks).get(),
+      db.collection(COLLECTIONS.projects).get(),
+      db.collection(COLLECTIONS.leaveRequests).where("status", "==", "pending").get(),
+      db.collection(COLLECTIONS.auditLogs).orderBy("createdAt", "desc").limit(8).get(),
+      db.collection(COLLECTIONS.departments).get(),
+    ]);
 
-    const todayAttendanceAll = db
-      .prepare(
-        `SELECT user_id, status, check_in_at, check_out_at, late_minutes
-         FROM attendance_records
-         WHERE work_date = ?`
-      )
-      .all(today) as Array<{
-      user_id: number;
-      status: string;
-      check_in_at: string | null;
-      check_out_at: string | null;
-      late_minutes: number;
-    }>;
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+    const activeUserIds = approvedUsersSnap.docs.map((d) => d.id);
+    const profilesMap = await getDocsByIds(db, COLLECTIONS.employeeProfiles, activeUserIds);
 
-    const attByUser = new Map(todayAttendanceAll.map((a) => [a.user_id, a]));
+    const activeEmployees = approvedUsersSnap.docs
+      .map((uDoc) => {
+        const p = profilesMap.get(uDoc.id) || {};
+        const deptId = p.departmentId ? String(p.departmentId) : "";
+        return {
+          id: uDoc.id,
+          fullName: String(p.fullName || uDoc.data()?.displayName || uDoc.data()?.email || ""),
+          designation: String(p.designation || ""),
+          employeeCode: String(p.employeeCode || ""),
+          employmentStatus: String(p.employmentStatus || "active"),
+          departmentName: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+        };
+      })
+      .sort((a, b) => a.employeeCode.localeCompare(b.employeeCode));
+
+    const attByUser = new Map(
+      todayAttAllSnap.docs.map((d) => [String(d.data()?.userId || ""), d.data() || {}])
+    );
 
     let presentTodayCount = 0;
     let onLeaveTodayCount = 0;
@@ -181,15 +235,11 @@ export function createDashboardRouter(db: DatabaseSync): Router {
       const att = attByUser.get(emp.id);
       let effectiveStatus = "not_checked_in";
       if (att) {
-        effectiveStatus = att.status;
-        if (att.status === "on_leave") {
-          onLeaveTodayCount++;
-        } else if (att.status === "absent") {
-          absentOrUnmarkedCount++;
-        } else {
-          presentTodayCount++;
-        }
-      } else if (emp.employment_status === "on_leave") {
+        effectiveStatus = String(att.status || "present");
+        if (effectiveStatus === "on_leave") onLeaveTodayCount++;
+        else if (effectiveStatus === "absent") absentOrUnmarkedCount++;
+        else presentTodayCount++;
+      } else if (emp.employmentStatus === "on_leave") {
         effectiveStatus = "on_leave";
         onLeaveTodayCount++;
       } else {
@@ -197,52 +247,66 @@ export function createDashboardRouter(db: DatabaseSync): Router {
       }
       return {
         userId: emp.id,
-        employeeCode: emp.employee_code,
-        fullName: emp.full_name,
+        employeeCode: emp.employeeCode,
+        fullName: emp.fullName,
         designation: emp.designation,
-        departmentName: emp.department_name,
+        departmentName: emp.departmentName,
         status: effectiveStatus,
-        checkInAt: att?.check_in_at ?? null,
-        checkOutAt: att?.check_out_at ?? null,
-        lateMinutes: att?.late_minutes ?? 0,
+        checkInAt: toIsoOrNull(att?.checkInAt),
+        checkOutAt: toIsoOrNull(att?.checkOutAt),
+        lateMinutes: Number(att?.lateMinutes || 0),
       };
     });
 
-    const taskAgg = db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN status != 'completed' THEN 1 ELSE 0 END) as pending_tasks,
-           SUM(CASE WHEN status != 'completed' AND due_date IS NOT NULL AND due_date < ? THEN 1 ELSE 0 END) as overdue_tasks
-         FROM tasks`
-      )
-      .get(today) as { pending_tasks: number | null; overdue_tasks: number | null };
+    let pendingTasksCount = 0;
+    let overdueTasksCount = 0;
+    const taskCountByProject = new Map<string, { total: number; completed: number }>();
+    const workloadByUser = new Map<string, { active: number; completed: number; review: number }>();
 
-    const allProjects = db
-      .prepare(
-        `SELECT p.id, p.name, p.client_name, p.is_internal, p.status, p.deadline,
-                COUNT(t.id) as total_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks
-         FROM projects p
-         LEFT JOIN tasks t ON t.project_id = p.id
-         GROUP BY p.id
-         ORDER BY p.deadline ASC`
-      )
-      .all() as Array<{
-      id: number;
-      name: string;
-      client_name: string;
-      is_internal: number;
-      status: string;
-      deadline: string;
-      total_tasks: number;
-      completed_tasks: number;
-    }>;
+    for (const tDoc of allTasksSnap.docs) {
+      const t = tDoc.data() || {};
+      const status = String(t.status || "todo");
+      const dueDate = t.dueDate ? String(t.dueDate) : null;
+      if (status !== "completed") {
+        pendingTasksCount++;
+        if (dueDate && dueDate < today) overdueTasksCount++;
+      }
+      const pid = t.projectId ? String(t.projectId) : "";
+      if (pid) {
+        const curr = taskCountByProject.get(pid) || { total: 0, completed: 0 };
+        curr.total++;
+        if (status === "completed") curr.completed++;
+        taskCountByProject.set(pid, curr);
+      }
+      const aid = t.assigneeId ? String(t.assigneeId) : "";
+      if (aid) {
+        const w = workloadByUser.get(aid) || { active: 0, completed: 0, review: 0 };
+        if (status === "completed") w.completed++;
+        else w.active++;
+        if (status === "under_review" || status === "revision_required") w.review++;
+        workloadByUser.set(aid, w);
+      }
+    }
 
-    const activeProjects = allProjects.filter((p) => p.status === "active");
-    const projectsWithProgress = allProjects.map((p) => ({
-      ...p,
-      progressPercent: p.total_tasks > 0 ? Math.round((p.completed_tasks / p.total_tasks) * 100) : 0,
-    }));
+    const projectsWithProgress = allProjectsSnap.docs
+      .map((pDoc) => {
+        const p = pDoc.data() || {};
+        const counts = taskCountByProject.get(pDoc.id) || { total: 0, completed: 0 };
+        return {
+          id: pDoc.id,
+          name: String(p.name || ""),
+          client_name: String(p.clientName || ""),
+          is_internal: p.isInternal ? 1 : 0,
+          status: String(p.status || "active"),
+          deadline: String(p.deadline || ""),
+          total_tasks: counts.total,
+          completed_tasks: counts.completed,
+          progressPercent: counts.total > 0 ? Math.round((counts.completed / counts.total) * 100) : 0,
+        };
+      })
+      .sort((a, b) => a.deadline.localeCompare(b.deadline));
+
+    const activeProjects = projectsWithProgress.filter((p) => p.status === "active");
     const avgProjectCompletion =
       projectsWithProgress.length > 0
         ? Math.round(
@@ -251,45 +315,60 @@ export function createDashboardRouter(db: DatabaseSync): Router {
           )
         : 0;
 
-    const teamWorkload = db
-      .prepare(
-        `SELECT u.id as user_id, ep.full_name, ep.designation,
-                COALESCE(d.name, 'Unassigned') as department_name,
-                SUM(CASE WHEN t.status != 'completed' AND t.id IS NOT NULL THEN 1 ELSE 0 END) as active_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks,
-                SUM(CASE WHEN t.status IN ('under_review', 'revision_required') THEN 1 ELSE 0 END) as review_tasks
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         LEFT JOIN tasks t ON t.assignee_id = u.id
-         WHERE u.is_active = 1
-         GROUP BY u.id
-         ORDER BY active_tasks DESC, ep.full_name ASC`
-      )
-      .all();
+    const teamWorkload = activeEmployees
+      .map((emp) => {
+        const w = workloadByUser.get(emp.id) || { active: 0, completed: 0, review: 0 };
+        return {
+          user_id: emp.id,
+          full_name: emp.fullName,
+          designation: emp.designation,
+          department_name: emp.departmentName,
+          active_tasks: w.active,
+          completed_tasks: w.completed,
+          review_tasks: w.review,
+        };
+      })
+      .sort((a, b) => b.active_tasks - a.active_tasks || a.full_name.localeCompare(b.full_name));
 
-    const pendingApprovals = db
-      .prepare(
-        `SELECT lr.id, lr.user_id, lr.leave_type, lr.start_date, lr.end_date, lr.days_count, lr.reason, lr.created_at,
-                ep.full_name, ep.designation, COALESCE(d.name, 'Unassigned') as department_name
-         FROM leave_requests lr
-         JOIN employee_profiles ep ON ep.user_id = lr.user_id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         WHERE lr.status = 'pending'
-         ORDER BY lr.created_at ASC`
-      )
-      .all();
+    const leaveUserIds = pendingLeavesSnap.docs.map((d) => String(d.data()?.userId || "")).filter(Boolean);
+    const leaveProfiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, leaveUserIds);
+    const pendingApprovals = pendingLeavesSnap.docs.map((d) => {
+      const l = d.data() || {};
+      const uid = String(l.userId || "");
+      const p = leaveProfiles.get(uid) || {};
+      const deptId = p.departmentId ? String(p.departmentId) : "";
+      return {
+        id: d.id,
+        user_id: uid,
+        leave_type: String(l.leaveType || ""),
+        start_date: String(l.startDate || ""),
+        end_date: String(l.endDate || ""),
+        days_count: Number(l.daysCount || 1),
+        reason: String(l.reason || ""),
+        created_at: toIsoString(l.createdAt),
+        full_name: String(p.fullName || "Unknown"),
+        designation: String(p.designation || ""),
+        department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+      };
+    });
 
-    const recentAuditLogs = db
-      .prepare(
-        `SELECT al.id, al.action, al.target_type, al.target_id, al.created_at,
-                ep.full_name as actor_name
-         FROM audit_logs al
-         LEFT JOIN employee_profiles ep ON ep.user_id = al.actor_user_id
-         ORDER BY al.id DESC
-         LIMIT 8`
-      )
-      .all();
+    const auditActorIds = recentAuditSnap.docs
+      .map((d) => String(d.data()?.actorUserId || ""))
+      .filter(Boolean);
+    const auditProfiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, auditActorIds);
+    const recentAuditLogs = recentAuditSnap.docs.map((d) => {
+      const al = d.data() || {};
+      const aid = al.actorUserId ? String(al.actorUserId) : "";
+      const actor = aid ? auditProfiles.get(aid) : undefined;
+      return {
+        id: d.id,
+        action: String(al.action || ""),
+        target_type: String(al.targetType || ""),
+        target_id: String(al.targetId || ""),
+        created_at: toIsoString(al.createdAt),
+        actor_name: actor ? String(actor.fullName || "") : null,
+      };
+    });
 
     res.json({
       personal,
@@ -299,11 +378,12 @@ export function createDashboardRouter(db: DatabaseSync): Router {
           presentToday: presentTodayCount,
           absentToday: absentOrUnmarkedCount,
           onLeaveToday: onLeaveTodayCount,
-          pendingTasks: taskAgg.pending_tasks ?? 0,
-          overdueTasks: taskAgg.overdue_tasks ?? 0,
+          pendingTasks: pendingTasksCount,
+          overdueTasks: overdueTasksCount,
           activeProjects: activeProjects.length,
           avgProjectCompletion,
           pendingApprovalsCount: pendingApprovals.length,
+          pendingRegistrationsCount: pendingUsersSnap.data().count,
         },
         projects: projectsWithProgress,
         teamWorkload,

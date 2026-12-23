@@ -1,12 +1,15 @@
 import {
+  CheckCircle2,
   LayoutGrid,
   List,
   Mail,
   Phone,
   Search,
+  Send,
   ShieldAlert,
   UserPlus,
   Users,
+  XCircle,
 } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -24,7 +27,7 @@ import {
 import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
-import type { EmployeeListItem } from "@/types/portal";
+import type { EmployeeListItem, InvitationItem, PendingRegistrationItem } from "@/types/portal";
 
 const STATUS_BADGE: Record<string, { label: string; tone: BadgeTone }> = {
   active: { label: "Active", tone: "success" },
@@ -33,7 +36,7 @@ const STATUS_BADGE: Record<string, { label: string; tone: BadgeTone }> = {
 };
 
 interface DepartmentOption {
-  id: number;
+  id: string;
   name: string;
 }
 
@@ -53,6 +56,25 @@ export function DirectoryPage() {
   // Add Employee modal
   const [addOpen, setAddOpen] = useState(searchParams.get("new") === "1");
   const [creating, setCreating] = useState(false);
+  const [pendingRequests, setPendingRequests] = useState<PendingRegistrationItem[]>([]);
+  const [invitations, setInvitations] = useState<InvitationItem[]>([]);
+  const [approveTarget, setApproveTarget] = useState<PendingRegistrationItem | null>(null);
+  const [approveForm, setApproveForm] = useState({
+    roleSlug: "employee",
+    departmentId: "",
+    designation: "Team Member",
+    employeeCode: "",
+  });
+  const [approving, setApproving] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviting, setInviting] = useState(false);
+  const [inviteForm, setInviteForm] = useState({
+    fullName: "",
+    email: "",
+    designation: "",
+    departmentId: "",
+    roleSlug: "employee",
+  });
   const [form, setForm] = useState({
     fullName: "",
     email: "",
@@ -106,9 +128,24 @@ export function DirectoryPage() {
     }
   }, [query, deptFilter, statusFilter, pushToast]);
 
+  const loadAdminQueues = useCallback(async () => {
+    if (!canManage) return;
+    try {
+      const [pendingRes, inviteRes] = await Promise.all([
+        apiRequest<{ requests: PendingRegistrationItem[] }>("/api/employees/pending"),
+        apiRequest<{ invitations: InvitationItem[] }>("/api/employees/invitations"),
+      ]);
+      setPendingRequests(pendingRes.requests.filter((r) => r.accountStatus === "pending"));
+      setInvitations(inviteRes.invitations.filter((i) => i.status === "pending"));
+    } catch {
+      // ignore
+    }
+  }, [canManage]);
+
   useEffect(() => {
     void loadMeta();
-  }, [loadMeta]);
+    void loadAdminQueues();
+  }, [loadMeta, loadAdminQueues]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -136,7 +173,7 @@ export function DirectoryPage() {
           email: form.email,
           password: form.password,
           designation: form.designation,
-          departmentId: form.departmentId ? Number(form.departmentId) : null,
+          departmentId: form.departmentId || null,
           roleSlug: form.roleSlug,
           joiningDate: form.joiningDate,
           phone: form.phone,
@@ -161,11 +198,87 @@ export function DirectoryPage() {
         bio: "",
       });
       closeAddModal();
-      await loadEmployees();
+      await Promise.all([loadEmployees(), loadAdminQueues()]);
     } catch (err) {
       pushToast("Could not create employee", "error", err instanceof Error ? err.message : undefined);
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleApproveRequest = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!approveTarget) return;
+    setApproving(true);
+    try {
+      await apiRequest(`/api/employees/${approveTarget.id}/approve`, {
+        method: "POST",
+        body: JSON.stringify({
+          roleSlug: approveForm.roleSlug,
+          departmentId: approveForm.departmentId || null,
+          designation: approveForm.designation,
+          ...(approveForm.employeeCode.trim() ? { employeeCode: approveForm.employeeCode.trim() } : {}),
+        }),
+      });
+      pushToast("Access approved", "success", `${approveTarget.fullName} can now access the portal.`);
+      setApproveTarget(null);
+      await Promise.all([loadEmployees(), loadAdminQueues()]);
+    } catch (err) {
+      pushToast("Approval failed", "error", err instanceof Error ? err.message : undefined);
+    } finally {
+      setApproving(false);
+    }
+  };
+
+  const handleRejectRequest = async (reqItem: PendingRegistrationItem) => {
+    try {
+      await apiRequest(`/api/employees/${reqItem.id}/reject`, { method: "POST" });
+      pushToast("Access request declined", "info");
+      await loadAdminQueues();
+    } catch (err) {
+      pushToast("Action failed", "error", err instanceof Error ? err.message : undefined);
+    }
+  };
+
+  const handleCreateInvitation = async (e: FormEvent) => {
+    e.preventDefault();
+    setInviting(true);
+    try {
+      const res = await apiRequest<{ emailStatus: string; emailMessage: string }>(
+        "/api/employees/invitations",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            fullName: inviteForm.fullName,
+            email: inviteForm.email,
+            designation: inviteForm.designation,
+            departmentId: inviteForm.departmentId || null,
+            roleSlug: inviteForm.roleSlug,
+          }),
+        }
+      );
+      pushToast(
+        res.emailStatus === "sent" ? "Invitation sent" : "Invitation created",
+        res.emailStatus === "sent" ? "success" : "info",
+        res.emailMessage
+      );
+      setInviteOpen(false);
+      setInviteForm({ fullName: "", email: "", designation: "", departmentId: "", roleSlug: "employee" });
+      await loadAdminQueues();
+    } catch (err) {
+      pushToast("Could not invite employee", "error", err instanceof Error ? err.message : undefined);
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleRevokeInvitation = async (id: string) => {
+    try {
+      await apiRequest(`/api/employees/invitations/${id}`, { method: "DELETE" });
+      pushToast("Invitation revoked", "info");
+      await loadAdminQueues();
+    } catch (err) {
+      pushToast("Failed to revoke", "error", err instanceof Error ? err.message : undefined);
     }
   };
 
@@ -213,12 +326,113 @@ export function DirectoryPage() {
           </div>
 
           {canManage && (
-            <Button onClick={() => setAddOpen(true)} icon={<UserPlus className="h-4 w-4" />}>
-              Add Employee
-            </Button>
+            <>
+              <Button variant="outline" onClick={() => setInviteOpen(true)} icon={<Send className="h-4 w-4" />}>
+                Invite
+              </Button>
+              <Button onClick={() => setAddOpen(true)} icon={<UserPlus className="h-4 w-4" />}>
+                Add Employee
+              </Button>
+            </>
           )}
         </div>
       </div>
+
+      {/* Admin Pending Access Approvals & Invitations */}
+      {canManage && (pendingRequests.length > 0 || invitations.length > 0) && (
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          {pendingRequests.length > 0 && (
+            <Card className="p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-[15.5px] font-semibold">Pending Access Requests</h2>
+                <Badge tone="warning">{pendingRequests.length} awaiting</Badge>
+              </div>
+              <div className="space-y-2.5">
+                {pendingRequests.map((reqItem) => (
+                  <div
+                    key={reqItem.id}
+                    className="flex flex-col gap-2.5 rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 p-3 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[13.5px] font-semibold">{reqItem.fullName}</p>
+                      <p className="truncate text-[12px] text-[var(--gs-muted)]">{reqItem.email}</p>
+                      <div className="mt-1 flex flex-wrap gap-1.5">
+                        <Badge tone={reqItem.emailVerified ? "success" : "warning"}>
+                          {reqItem.emailVerified ? "Email Verified" : "Unverified Email"}
+                        </Badge>
+                        {reqItem.authProviders.map((pr) => (
+                          <Badge key={pr} tone="neutral">
+                            {pr === "google.com" ? "Google" : "Email"}
+                          </Badge>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <Button
+                        size="sm"
+                        disabled={!reqItem.emailVerified}
+                        onClick={() => {
+                          setApproveTarget(reqItem);
+                          setApproveForm({
+                            roleSlug: "employee",
+                            departmentId: departments[0]?.id || "",
+                            designation: "Team Member",
+                            employeeCode: "",
+                          });
+                        }}
+                        icon={<CheckCircle2 className="h-3.5 w-3.5" />}
+                      >
+                        Approve
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void handleRejectRequest(reqItem)}
+                        icon={<XCircle className="h-3.5 w-3.5" />}
+                      >
+                        Decline
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+
+          {invitations.length > 0 && (
+            <Card className="p-4">
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-[15.5px] font-semibold">Pending Invitations</h2>
+                <Badge tone="sage">{invitations.length} open</Badge>
+              </div>
+              <div className="space-y-2.5">
+                {invitations.map((inv) => (
+                  <div
+                    key={inv.id}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 p-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[13.5px] font-semibold">
+                        {inv.fullName} · {inv.employeeCode}
+                      </p>
+                      <p className="truncate text-[12px] text-[var(--gs-muted)]">
+                        {inv.email} · {inv.designation} ({inv.roleSlug})
+                      </p>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => void handleRevokeInvitation(inv.id)}
+                    >
+                      Revoke
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            </Card>
+          )}
+        </div>
+      )}
 
       {/* Filters Bar */}
       <Card className="p-4">
@@ -538,6 +752,152 @@ export function DirectoryPage() {
             </Button>
             <Button type="submit" loading={creating}>
               Create Employee
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Admin Approve Pending Access Request Modal */}
+      <Modal
+        open={Boolean(approveTarget)}
+        onClose={() => setApproveTarget(null)}
+        title={`Approve ${approveTarget?.fullName || ""}`}
+        subtitle={approveTarget?.email}
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleApproveRequest} className="space-y-4">
+          <div>
+            <label className="mb-1 block text-[12.5px] font-medium">Designation *</label>
+            <input
+              required
+              value={approveForm.designation}
+              onChange={(e) => setApproveForm({ ...approveForm, designation: e.target.value })}
+              className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-[12.5px] font-medium">Department</label>
+              <select
+                value={approveForm.departmentId}
+                onChange={(e) => setApproveForm({ ...approveForm, departmentId: e.target.value })}
+                className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+              >
+                <option value="">Unassigned</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[12.5px] font-medium">Portal Role</label>
+              <select
+                value={approveForm.roleSlug}
+                onChange={(e) => setApproveForm({ ...approveForm, roleSlug: e.target.value })}
+                className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+              >
+                <option value="employee">Employee</option>
+                <option value="manager">Manager</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label className="mb-1 block text-[12.5px] font-medium">
+              Employee Code (optional — auto-assigned if blank)
+            </label>
+            <input
+              placeholder="e.g. GS-002"
+              value={approveForm.employeeCode}
+              onChange={(e) => setApproveForm({ ...approveForm, employeeCode: e.target.value })}
+              className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+            />
+          </div>
+          <div className="flex justify-end gap-2.5 pt-2">
+            <Button type="button" variant="outline" onClick={() => setApproveTarget(null)}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={approving}>
+              Approve Access
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Admin Invite Employee Modal */}
+      <Modal
+        open={inviteOpen}
+        onClose={() => setInviteOpen(false)}
+        title="Invite Employee"
+        subtitle="Pre-assign role and department. Once they verify that email or sign in with Google, access activates automatically."
+        maxWidth="max-w-md"
+      >
+        <form onSubmit={handleCreateInvitation} className="space-y-4">
+          <div>
+            <label className="mb-1 block text-[12.5px] font-medium">Full Name *</label>
+            <input
+              required
+              value={inviteForm.fullName}
+              onChange={(e) => setInviteForm({ ...inviteForm, fullName: e.target.value })}
+              className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-[12.5px] font-medium">Work Email *</label>
+            <input
+              type="email"
+              required
+              value={inviteForm.email}
+              onChange={(e) => setInviteForm({ ...inviteForm, email: e.target.value })}
+              className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-[12.5px] font-medium">Designation *</label>
+            <input
+              required
+              value={inviteForm.designation}
+              onChange={(e) => setInviteForm({ ...inviteForm, designation: e.target.value })}
+              className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="mb-1 block text-[12.5px] font-medium">Department</label>
+              <select
+                value={inviteForm.departmentId}
+                onChange={(e) => setInviteForm({ ...inviteForm, departmentId: e.target.value })}
+                className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+              >
+                <option value="">Unassigned</option>
+                {departments.map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[12.5px] font-medium">Portal Role</label>
+              <select
+                value={inviteForm.roleSlug}
+                onChange={(e) => setInviteForm({ ...inviteForm, roleSlug: e.target.value })}
+                className="h-9.5 w-full rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] px-3 text-[13.5px]"
+              >
+                <option value="employee">Employee</option>
+                <option value="manager">Manager</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2.5 pt-2">
+            <Button type="button" variant="outline" onClick={() => setInviteOpen(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" loading={inviting}>
+              Create Invitation
             </Button>
           </div>
         </form>

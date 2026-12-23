@@ -1,0 +1,321 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ---------------------------------------------------------
+    // Core Auth & RBAC Helpers (Deny by default)
+    // ---------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function userPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function currentUser() {
+      return get(userPath(request.auth.uid)).data;
+    }
+
+    function isApproved() {
+      return isEmailVerified()
+        && exists(userPath(request.auth.uid))
+        && currentUser().accountStatus == 'approved';
+    }
+
+    function roleSlug() {
+      return currentUser().roleSlug;
+    }
+
+    function hasPerm(permKey) {
+      return isApproved()
+        && exists(/databases/$(database)/documents/rolePermissions/$(roleSlug() + '__' + permKey));
+    }
+
+    function isProjectMember(projectId) {
+      return isApproved()
+        && (
+          exists(/databases/$(database)/documents/projectMembers/$(projectId + '__' + request.auth.uid))
+          || (
+            exists(/databases/$(database)/documents/projects/$(projectId))
+            && get(/databases/$(database)/documents/projects/$(projectId)).data.managerId == request.auth.uid
+          )
+        );
+    }
+
+    function canReadChannel(channelId) {
+      let chPath = /databases/$(database)/documents/channels/$(channelId);
+      return isApproved()
+        && exists(chPath)
+        && (
+          get(chPath).data.projectId == null
+          || hasPerm('projects.manage')
+          || isProjectMember(get(chPath).data.projectId)
+        );
+    }
+
+    // ---------------------------------------------------------
+    // Identity & Profiles
+    // All identity/role/status mutations are Admin SDK only.
+    // ---------------------------------------------------------
+    match /users/{uid} {
+      allow read: if (isSignedIn() && request.auth.uid == uid)
+        || hasPerm('employees.manage');
+      allow write: if false;
+    }
+
+    match /employeeProfiles/{uid} {
+      // Directory listings go through the filtered Express API so confidential HR
+      // fields (personalEmail, emergencyContact, address, hrNotes, phone) are never
+      // exposed directly to other employees.
+      allow read: if (isApproved() && request.auth.uid == uid)
+        || hasPerm('employees.view_confidential');
+      allow write: if false;
+    }
+
+    match /userPreferences/{uid} {
+      allow read: if isApproved() && request.auth.uid == uid;
+      allow create, update: if isApproved()
+        && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly([
+          'userId',
+          'email_notifications',
+          'task_alerts',
+          'leave_alerts',
+          'announcement_alerts',
+          'theme',
+          'atmosphere',
+          'updatedAt'
+        ])
+        && request.resource.data.userId == uid;
+      allow delete: if false;
+    }
+
+    // ---------------------------------------------------------
+    // System Taxonomy & Configuration (read for approved; write Admin SDK only)
+    // ---------------------------------------------------------
+    match /roles/{roleId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /permissions/{permId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /rolePermissions/{rpId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /departments/{deptId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /companySettings/{settingId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Attendance & Leaves
+    // Writes are strictly server-mediated (trusted timestamps & transactions).
+    // ---------------------------------------------------------
+    match /attendanceRecords/{recordId} {
+      allow read: if isApproved()
+        && (resource.data.userId == request.auth.uid || hasPerm('attendance.view_all'));
+      allow write: if false;
+    }
+
+    match /attendanceBreaks/{breakId} {
+      allow read: if isApproved()
+        && (resource.data.userId == request.auth.uid || hasPerm('attendance.view_all'));
+      allow write: if false;
+    }
+
+    match /leaveRequests/{leaveId} {
+      allow read: if isApproved()
+        && (resource.data.userId == request.auth.uid || hasPerm('leaves.approve'));
+      allow write: if false;
+    }
+
+    match /holidays/{holidayId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /teamEvents/{eventId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Projects & Tasks
+    // ---------------------------------------------------------
+    match /projects/{projectId} {
+      allow read: if isApproved()
+        && (hasPerm('projects.manage') || isProjectMember(projectId));
+      allow write: if false;
+    }
+
+    match /projectMembers/{memberId} {
+      allow read: if isApproved()
+        && (
+          resource.data.userId == request.auth.uid
+          || hasPerm('projects.manage')
+          || isProjectMember(resource.data.projectId)
+        );
+      allow write: if false;
+    }
+
+    match /projectComments/{commentId} {
+      allow read: if isApproved()
+        && (hasPerm('projects.manage') || isProjectMember(resource.data.projectId));
+      allow write: if false;
+    }
+
+    match /tasks/{taskId} {
+      allow read: if isApproved()
+        && (hasPerm('tasks.manage_all') || resource.data.assigneeId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /taskComments/{commentId} {
+      allow read: if isApproved()
+        && (
+          hasPerm('tasks.manage_all')
+          || (
+            exists(/databases/$(database)/documents/tasks/$(resource.data.taskId))
+            && get(/databases/$(database)/documents/tasks/$(resource.data.taskId)).data.assigneeId == request.auth.uid
+          )
+        );
+      allow write: if false;
+    }
+
+    match /taskChecklists/{checklistId} {
+      allow read: if isApproved()
+        && (
+          hasPerm('tasks.manage_all')
+          || (
+            exists(/databases/$(database)/documents/tasks/$(resource.data.taskId))
+            && get(/databases/$(database)/documents/tasks/$(resource.data.taskId)).data.assigneeId == request.auth.uid
+          )
+        );
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Communication, Announcements & Notifications
+    // ---------------------------------------------------------
+    match /announcements/{announcementId} {
+      allow read: if isApproved();
+      allow write: if false;
+    }
+
+    match /channels/{channelId} {
+      allow read: if isApproved()
+        && (
+          resource.data.projectId == null
+          || hasPerm('projects.manage')
+          || isProjectMember(resource.data.projectId)
+        );
+      allow write: if false;
+    }
+
+    match /channelMessages/{messageId} {
+      allow read: if canReadChannel(resource.data.channelId);
+      allow write: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow read: if isApproved() && resource.data.userId == request.auth.uid;
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // HR Documents & Files
+    // ---------------------------------------------------------
+    match /hrDocuments/{docId} {
+      allow read: if isApproved()
+        && (
+          resource.data.accessLevel == 'all'
+          || (resource.data.accessLevel == 'manager_only' && hasPerm('employees.manage'))
+          || (resource.data.accessLevel == 'owner_only' && resource.data.ownerUserId == request.auth.uid)
+        );
+      allow write: if false;
+    }
+
+    match /hrDocumentAcknowledgements/{ackId} {
+      allow read: if isApproved()
+        && (resource.data.userId == request.auth.uid || hasPerm('employees.manage'));
+      allow write: if false;
+    }
+
+    match /managedFiles/{fileId} {
+      allow read: if isApproved()
+        && (
+          (resource.data.accessLevel == 'all' || hasPerm('employees.manage'))
+          && (
+            resource.data.projectId == null
+            || hasPerm('projects.manage')
+            || hasPerm('employees.manage')
+            || isProjectMember(resource.data.projectId)
+          )
+        );
+      allow write: if false;
+    }
+
+    match /fileVersions/{versionId} {
+      allow read: if isApproved()
+        && exists(/databases/$(database)/documents/managedFiles/$(resource.data.fileId))
+        && (
+          (
+            get(/databases/$(database)/documents/managedFiles/$(resource.data.fileId)).data.accessLevel == 'all'
+            || hasPerm('employees.manage')
+          )
+          && (
+            get(/databases/$(database)/documents/managedFiles/$(resource.data.fileId)).data.projectId == null
+            || hasPerm('projects.manage')
+            || hasPerm('employees.manage')
+            || isProjectMember(get(/databases/$(database)/documents/managedFiles/$(resource.data.fileId)).data.projectId)
+          )
+        );
+      allow write: if false;
+    }
+
+    // ---------------------------------------------------------
+    // Server-Only Operational Collections
+    // ---------------------------------------------------------
+    match /auditLogs/{logId} {
+      allow read: if hasPerm('audit.view');
+      allow write: if false;
+    }
+
+    match /uploads/{uploadId} {
+      allow read, write: if false;
+    }
+
+    match /invitations/{invitationId} {
+      allow read, write: if false;
+    }
+
+    match /counters/{counterId} {
+      allow read, write: if false;
+    }
+
+    match /mailQueue/{mailId} {
+      allow read, write: if false;
+    }
+
+    // Default deny for everything else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

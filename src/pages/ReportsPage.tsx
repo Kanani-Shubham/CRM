@@ -2,12 +2,13 @@ import { BarChart3, Download, Printer, Shield } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Badge, Button, Card, EmptyState, Skeleton } from "@/components/ui/Primitives";
 import { useAuth } from "@/context/AuthContext";
-import { apiRequest, formatDateReadable, formatMinutesAsHours } from "@/lib/api";
+import { useToast } from "@/context/ToastContext";
+import { apiRequest, downloadAuthorizedFile, formatDateReadable, formatMinutesAsHours } from "@/lib/api";
 
 interface ReportsPayload {
   range: { startDate: string; endDate: string };
   attendanceSummary: Array<{
-    user_id: number;
+    user_id: string;
     employee_code: string;
     full_name: string;
     department_name: string;
@@ -18,7 +19,7 @@ interface ReportsPayload {
     total_minutes: number;
   }>;
   leaveSummary: Array<{
-    id: number;
+    id: string;
     full_name: string;
     leave_type: string;
     start_date: string;
@@ -27,7 +28,7 @@ interface ReportsPayload {
     status: string;
   }>;
   overdueTasks: Array<{
-    id: number;
+    id: string;
     title: string;
     due_date: string;
     priority: string;
@@ -44,6 +45,7 @@ interface ReportsPayload {
 
 export function ReportsPage() {
   const { hasPermission } = useAuth();
+  const { pushToast } = useToast();
   const [startDate, setStartDate] = useState(
     new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)
   );
@@ -108,11 +110,25 @@ export function ReportsPage() {
             onChange={(e) => setEndDate(e.target.value)}
             className="h-9 rounded-xl border border-[var(--gs-border)] bg-[var(--gs-card)] px-2.5 text-[12.5px]"
           />
-          <a href={`/api/reports/export.csv?startDate=${startDate}&endDate=${endDate}`}>
-            <Button size="sm" variant="secondary" icon={<Download className="h-3.5 w-3.5" />}>
-              Export CSV
-            </Button>
-          </a>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<Download className="h-3.5 w-3.5" />}
+            onClick={() =>
+              void downloadAuthorizedFile(
+                `/api/reports/export.csv?startDate=${startDate}&endDate=${endDate}`,
+                `grow-socialee-report-${startDate}-to-${endDate}.csv`
+              ).catch((err) =>
+                pushToast(
+                  "CSV export failed",
+                  "error",
+                  err instanceof Error ? err.message : undefined
+                )
+              )
+            }
+          >
+            Export CSV
+          </Button>
           <Button size="sm" variant="outline" onClick={() => window.print()} icon={<Printer className="h-3.5 w-3.5" />}>
             Print / PDF
           </Button>

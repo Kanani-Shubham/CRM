@@ -53,7 +53,7 @@ export function EmployeeProfilePage() {
   const { pushToast } = useToast();
 
   const [data, setData] = useState<EmployeeProfileResponse | null>(null);
-  const [departments, setDepartments] = useState<Array<{ id: number; name: string }>>([]);
+  const [departments, setDepartments] = useState<Array<{ id: string; name: string }>>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<ProfileTab>("overview");
 
@@ -85,7 +85,7 @@ export function EmployeeProfilePage() {
     try {
       const [profileRes, metaRes] = await Promise.all([
         apiRequest<EmployeeProfileResponse>(`/api/employees/${id}`),
-        apiRequest<{ departments: Array<{ id: number; name: string }> }>("/api/settings/meta"),
+        apiRequest<{ departments: Array<{ id: string; name: string }> }>("/api/settings/meta"),
       ]);
       setData(profileRes);
       setDepartments(metaRes.departments);
@@ -130,7 +130,7 @@ export function EmployeeProfilePage() {
         body: JSON.stringify({
           fullName: editForm.fullName,
           designation: editForm.designation,
-          departmentId: editForm.departmentId ? Number(editForm.departmentId) : null,
+          departmentId: editForm.departmentId || null,
           roleSlug: editForm.roleSlug,
           employmentStatus: editForm.employmentStatus,
           phone: editForm.phone,
@@ -568,7 +568,7 @@ export function EmployeeProfilePage() {
             <EmptyState
               icon={<FileText className="h-5 w-5" />}
               title="No accessible HR documents yet"
-              description="HR documents and policies are scheduled for Phase 3."
+              description="HR documents and policies published for your role will appear here."
             />
           ) : (
             <div className="space-y-2.5">

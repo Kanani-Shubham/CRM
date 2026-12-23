@@ -39,7 +39,7 @@ interface AttendanceOverview {
     graceMinutes: number;
   };
   todayRecord: {
-    id: number;
+    id: string;
     work_date: string;
     check_in_at: string | null;
     check_out_at: string | null;
@@ -48,11 +48,11 @@ interface AttendanceOverview {
     total_minutes: number;
     liveWorkedMinutes: number;
     totalBreakMinutes: number;
-    activeBreak: { id: number; start_at: string } | null;
-    breaks: Array<{ id: number; start_at: string; end_at: string | null; duration_minutes: number }>;
+    activeBreak: { id: string; start_at: string } | null;
+    breaks: Array<{ id: string; start_at: string; end_at: string | null; duration_minutes: number }>;
   } | null;
   history: Array<{
-    id: number;
+    id: string;
     work_date: string;
     check_in_at: string | null;
     check_out_at: string | null;
@@ -63,12 +63,12 @@ interface AttendanceOverview {
     note: string;
   }>;
   teamToday: Array<{
-    user_id: number;
+    user_id: string;
     full_name: string;
     designation: string;
     employee_code: string;
     department_name: string;
-    record_id: number | null;
+    record_id: string | null;
     status: string | null;
     check_in_at: string | null;
     check_out_at: string | null;
@@ -102,7 +102,7 @@ export function AttendancePage() {
   const [acting, setActing] = useState(false);
   const [tickNow, setTickNow] = useState(Date.now());
   const [editTarget, setEditTarget] = useState<{
-    recordId: number;
+    recordId: string;
     fullName: string;
     status: string;
     note: string;

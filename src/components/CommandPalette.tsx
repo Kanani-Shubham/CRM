@@ -20,20 +20,20 @@ import { SIDEBAR_NAV } from "@/lib/navigation";
 
 interface SearchResult {
   employees: Array<{
-    id: number;
+    id: string;
     full_name: string;
     designation: string;
     employee_code: string;
     department_name: string;
   }>;
   tasks: Array<{
-    id: number;
+    id: string;
     title: string;
     status: string;
     project_name: string | null;
   }>;
   projects: Array<{
-    id: number;
+    id: string;
     name: string;
     client_name: string;
     status: string;

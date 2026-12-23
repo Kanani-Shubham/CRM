@@ -8,12 +8,13 @@ import {
   Image as ImageIcon,
   Plus,
   Search,
+  Trash2,
   Upload,
 } from "lucide-react";
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent } from "react";
 import { Badge, Button, Card, Drawer, EmptyState, Modal, Skeleton, cn } from "@/components/ui/Primitives";
 import { useToast } from "@/context/ToastContext";
-import { apiRequest } from "@/lib/api";
+import { apiRequest, downloadAuthorizedFile, fetchAuthorizedBlobUrl } from "@/lib/api";
 
 const FOLDERS = [
   "all",
@@ -27,7 +28,7 @@ const FOLDERS = [
 ];
 
 interface FileVersion {
-  id: number;
+  id: string;
   version_label: string;
   storage_url: string;
   notes: string;
@@ -36,7 +37,7 @@ interface FileVersion {
 }
 
 interface ManagedFile {
-  id: number;
+  id: string;
   folder: string;
   name: string;
   file_type: string;
@@ -52,13 +53,14 @@ interface ManagedFile {
 export function FilesPage() {
   const { pushToast } = useToast();
   const [files, setFiles] = useState<ManagedFile[]>([]);
-  const [projects, setProjects] = useState<Array<{ id: number; name: string }>>([]);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
   const [canManageRestricted, setCanManageRestricted] = useState(false);
   const [folder, setFolder] = useState("all");
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
 
   const [selectedFile, setSelectedFile] = useState<ManagedFile | null>(null);
+  const [previewBlobUrl, setPreviewBlobUrl] = useState("");
   const [newVersion, setNewVersion] = useState({ versionLabel: "", storageUrl: "", notes: "" });
 
   const [addOpen, setAddOpen] = useState(false);
@@ -89,7 +91,7 @@ export function FilesPage() {
       if (query.trim()) qs.set("q", query.trim());
       const res = await apiRequest<{
         files: ManagedFile[];
-        projects: Array<{ id: number; name: string }>;
+        projects: Array<{ id: string; name: string }>;
         canManageRestricted: boolean;
       }>(`/api/files?${qs.toString()}`);
       setFiles(res.files);
@@ -137,6 +139,46 @@ export function FilesPage() {
     reader.readAsDataURL(file);
   };
 
+  useEffect(() => {
+    let active = true;
+    let revokeUrl = "";
+    if (!selectedFile || !selectedFile.storage_url.startsWith("/api/")) {
+      setPreviewBlobUrl("");
+      return;
+    }
+    if (/\.(png|jpe?g|gif|webp|pdf)$/i.test(selectedFile.name)) {
+      fetchAuthorizedBlobUrl(`${selectedFile.storage_url}?inline=1`)
+        .then((url) => {
+          if (!active) {
+            URL.revokeObjectURL(url);
+            return;
+          }
+          revokeUrl = url;
+          setPreviewBlobUrl(url);
+        })
+        .catch(() => {
+          if (active) setPreviewBlobUrl("");
+        });
+    } else {
+      setPreviewBlobUrl("");
+    }
+    return () => {
+      active = false;
+      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+    };
+  }, [selectedFile]);
+
+  const handleDeleteFile = async (fileId: string) => {
+    try {
+      await apiRequest(`/api/files/${fileId}`, { method: "DELETE" });
+      pushToast("File removed", "success");
+      setSelectedFile(null);
+      await load();
+    } catch (err) {
+      pushToast("Could not delete file", "error", err instanceof Error ? err.message : undefined);
+    }
+  };
+
   const handleCreate = async (e: FormEvent) => {
     e.preventDefault();
     setUploading(true);
@@ -155,18 +197,18 @@ export function FilesPage() {
             fileType: form.fileType,
             mimeType: pickedFile.mimeType,
             base64Data: pickedFile.base64Data,
-            projectId: form.projectId ? Number(form.projectId) : null,
+            projectId: form.projectId || null,
             accessLevel: form.accessLevel,
             notes: form.notes,
           }),
         });
-        pushToast("File uploaded securely", "success");
+        pushToast("File uploaded securely to Firebase Storage", "success");
       } else {
         await apiRequest("/api/files", {
           method: "POST",
           body: JSON.stringify({
             ...form,
-            projectId: form.projectId ? Number(form.projectId) : null,
+            projectId: form.projectId || null,
           }),
         });
         pushToast("Cloud asset registered", "success");
@@ -300,22 +342,32 @@ export function FilesPage() {
                   <History className="h-3.5 w-3.5" />
                   Preview & Versions
                 </button>
-                <a
-                  href={file.storage_url}
-                  target={file.storage_url.startsWith("/api/") ? undefined : "_blank"}
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
-                >
-                  {file.storage_url.startsWith("/api/") ? (
-                    <>
-                      Download <Download className="h-3.5 w-3.5" />
-                    </>
-                  ) : (
-                    <>
-                      Open <ExternalLink className="h-3.5 w-3.5" />
-                    </>
-                  )}
-                </a>
+                {file.storage_url.startsWith("/api/") ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadAuthorizedFile(file.storage_url, file.name).catch((err) =>
+                        pushToast(
+                          "Download failed",
+                          "error",
+                          err instanceof Error ? err.message : undefined
+                        )
+                      )
+                    }
+                    className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline cursor-pointer"
+                  >
+                    Download <Download className="h-3.5 w-3.5" />
+                  </button>
+                ) : (
+                  <a
+                    href={file.storage_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
+                  >
+                    Open <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
               </div>
             </Card>
           ))}
@@ -332,38 +384,68 @@ export function FilesPage() {
           <div className="space-y-6">
             {selectedFile.storage_url.startsWith("/api/") && (
               <div className="overflow-hidden rounded-2xl border border-[var(--gs-border)] bg-[var(--gs-bg)] p-3">
-                {/\.(png|jpe?g|gif|webp)$/i.test(selectedFile.name) ? (
+                {/\.(png|jpe?g|gif|webp)$/i.test(selectedFile.name) && previewBlobUrl ? (
                   <img
-                    src={`${selectedFile.storage_url}?inline=1`}
+                    src={previewBlobUrl}
                     alt={selectedFile.name}
                     className="max-h-60 w-full rounded-xl object-contain"
                   />
-                ) : /\.pdf$/i.test(selectedFile.name) ? (
+                ) : /\.pdf$/i.test(selectedFile.name) && previewBlobUrl ? (
                   <iframe
-                    src={`${selectedFile.storage_url}?inline=1`}
+                    src={previewBlobUrl}
                     title={selectedFile.name}
                     className="h-64 w-full rounded-xl border-0"
                   />
                 ) : (
                   <p className="py-4 text-center text-[13px] text-[var(--gs-muted)]">
-                    Stored securely in portal storage ({selectedFile.size_label}).
+                    Stored securely in Firebase Storage ({selectedFile.size_label}).
                   </p>
                 )}
               </div>
             )}
 
-            <div className="rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] p-4">
-              <p className="text-[12px] text-[var(--gs-muted)]">
-                {selectedFile.storage_url.startsWith("/api/") ? "Protected File Endpoint" : "Cloud Storage URL"}
-              </p>
-              <a
-                href={selectedFile.storage_url}
-                target={selectedFile.storage_url.startsWith("/api/") ? undefined : "_blank"}
-                rel="noreferrer"
-                className="mt-1 block break-all text-[13.5px] font-medium text-[var(--gs-accent-text)] hover:underline"
+            <div className="rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)] p-4 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[12px] text-[var(--gs-muted)]">
+                  {selectedFile.storage_url.startsWith("/api/") ? "Protected Storage File" : "Cloud Storage URL"}
+                </p>
+                {selectedFile.storage_url.startsWith("/api/") ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void downloadAuthorizedFile(selectedFile.storage_url, selectedFile.name).catch(
+                        (err) =>
+                          pushToast(
+                            "Download failed",
+                            "error",
+                            err instanceof Error ? err.message : undefined
+                          )
+                      )
+                    }
+                    className="mt-1 inline-flex items-center gap-1.5 text-[13.5px] font-medium text-[var(--gs-accent-text)] hover:underline cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download {selectedFile.name}
+                  </button>
+                ) : (
+                  <a
+                    href={selectedFile.storage_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="mt-1 block break-all text-[13.5px] font-medium text-[var(--gs-accent-text)] hover:underline"
+                  >
+                    {selectedFile.storage_url}
+                  </a>
+                )}
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void handleDeleteFile(selectedFile.id)}
+                icon={<Trash2 className="h-3.5 w-3.5 text-[var(--gs-error)]" />}
               >
-                {selectedFile.storage_url}
-              </a>
+                Delete
+              </Button>
             </div>
 
             <div>
@@ -490,7 +572,7 @@ export function FilesPage() {
             <label className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--gs-forest)]/40 bg-[var(--gs-sage-soft)] p-5 text-center cursor-pointer hover:bg-[var(--gs-sage)]/60 transition">
               <Upload className="h-5 w-5 text-[var(--gs-accent-text)]" />
               <span className="mt-2 text-[13px] font-medium">
-                {pickedFile ? `${pickedFile.name} (${pickedFile.sizeLabel})` : "Click to choose a file from your Mac/PC"}
+                {pickedFile ? `${pickedFile.name} (${pickedFile.sizeLabel})` : "Click to choose a file from your device"}
               </span>
               <span className="mt-0.5 text-[11.5px] text-[var(--gs-muted)]">
                 Images, PDFs, scripts, graphics, or short exports up to 20 MB

@@ -1,8 +1,16 @@
-import type { DatabaseSync } from "node:sqlite";
 import { Router } from "express";
 import { z } from "zod";
-import { requireAuth, requirePermission } from "../auth.js";
-import { logAudit } from "../db.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import {
+  COLLECTIONS,
+  getCompanySettings,
+  getDocsByIds,
+  serverTimestamp,
+  toIsoString,
+} from "../firebase/firestore.js";
+import { createNotification } from "../firebase/notifications.js";
+import { requireAuth, requirePermission } from "../middleware/firebaseAuth.js";
 
 const taskStatusSchema = z.object({
   status: z.enum(["todo", "in_progress", "under_review", "revision_required", "completed"]),
@@ -13,151 +21,236 @@ const leaveDecisionSchema = z.object({
   remarks: z.string().max(400).optional().default(""),
 });
 
-export function createMiscRouter(db: DatabaseSync): Router {
+export function createMiscRouter(services: FirebaseAdminServices): Router {
   const router = Router();
+  const { db } = services;
 
   // Notifications
-  router.get("/notifications", requireAuth, (req, res) => {
-    const items = db
-      .prepare(
-        `SELECT id, type, title, body, link, is_read, created_at
-         FROM notifications
-         WHERE user_id = ?
-         ORDER BY created_at DESC, id DESC
-         LIMIT 50`
-      )
-      .all(req.user!.id) as Array<{
-      id: number;
-      type: string;
-      title: string;
-      body: string;
-      link: string;
-      is_read: number;
-      created_at: string;
-    }>;
+  router.get("/notifications", requireAuth, async (req, res) => {
+    const snap = await db
+      .collection(COLLECTIONS.notifications)
+      .where("userId", "==", req.user!.uid)
+      .get();
+
+    const notifications = snap.docs
+      .map((d) => {
+        const n = d.data() || {};
+        return {
+          id: d.id,
+          type: String(n.type || "general"),
+          title: String(n.title || ""),
+          body: String(n.body || ""),
+          link: String(n.link || ""),
+          isRead: Boolean(n.isRead),
+          created_at: toIsoString(n.createdAt),
+        };
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, 50);
 
     res.json({
-      notifications: items.map((n) => ({ ...n, isRead: n.is_read === 1 })),
-      unreadCount: items.filter((n) => n.is_read === 0).length,
+      notifications,
+      unreadCount: notifications.filter((n) => !n.isRead).length,
     });
   });
 
-  router.patch("/notifications/:id/read", requireAuth, (req, res) => {
-    const id = Number(req.params.id);
-    const result = db
-      .prepare(`UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?`)
-      .run(id, req.user!.id);
-    if (result.changes === 0) {
-      res.status(404).json({ error: "Notification not found" });
+  router.patch("/notifications/:id/read", requireAuth, async (req, res) => {
+    const id = String(req.params.id);
+    const ref = db.collection(COLLECTIONS.notifications).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists || snap.data()?.userId !== req.user!.uid) {
+      res.status(404).json({ error: "Notification not found." });
       return;
     }
+    await ref.update({ isRead: true });
     res.json({ ok: true });
   });
 
-  router.post("/notifications/read-all", requireAuth, (req, res) => {
-    db.prepare(`UPDATE notifications SET is_read = 1 WHERE user_id = ?`).run(req.user!.id);
+  router.post("/notifications/read-all", requireAuth, async (req, res) => {
+    const snap = await db
+      .collection(COLLECTIONS.notifications)
+      .where("userId", "==", req.user!.uid)
+      .where("isRead", "==", false)
+      .get();
+    const batch = db.batch();
+    for (const d of snap.docs) {
+      batch.update(d.ref, { isRead: true });
+    }
+    if (!snap.empty) await batch.commit();
     res.json({ ok: true });
   });
 
   // Global search (permission-scoped)
-  router.get("/search", requireAuth, (req, res) => {
-    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+  router.get("/search", requireAuth, async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
     if (!q) {
       res.json({ employees: [], tasks: [], projects: [] });
       return;
     }
-    const like = `%${q}%`;
+
     const canManageEmployees = req.user!.permissions.has("employees.manage");
     const canManageTasks = req.user!.permissions.has("tasks.manage_all");
     const canManageProjects = req.user!.permissions.has("projects.manage");
 
-    const employees = db
-      .prepare(
-        `SELECT u.id, ep.full_name, ep.designation, ep.employee_code, COALESCE(d.name, 'Unassigned') as department_name
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         WHERE (u.is_active = 1 OR ? = 1)
-           AND (ep.full_name LIKE ? OR ep.designation LIKE ? OR ep.employee_code LIKE ?)
-         LIMIT 6`
-      )
-      .all(canManageEmployees ? 1 : 0, like, like, like);
+    const [usersSnap, deptsSnap, tasksSnap, projectsSnap, myMemSnap] = await Promise.all([
+      canManageEmployees
+        ? db.collection(COLLECTIONS.users).where("accountStatus", "in", ["approved", "disabled"]).get()
+        : db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.departments).get(),
+      canManageTasks
+        ? db.collection(COLLECTIONS.tasks).get()
+        : db.collection(COLLECTIONS.tasks).where("assigneeId", "==", req.user!.uid).get(),
+      db.collection(COLLECTIONS.projects).get(),
+      db.collection(COLLECTIONS.projectMembers).where("userId", "==", req.user!.uid).get(),
+    ]);
 
-    const tasks = db
-      .prepare(
-        `SELECT t.id, t.title, t.status, p.name as project_name
-         FROM tasks t
-         LEFT JOIN projects p ON p.id = t.project_id
-         WHERE (? = 1 OR t.assignee_id = ?)
-           AND t.title LIKE ?
-         LIMIT 6`
-      )
-      .all(canManageTasks ? 1 : 0, req.user!.id, like);
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      usersSnap.docs.map((d) => d.id)
+    );
 
-    const projects = db
-      .prepare(
-        `SELECT DISTINCT p.id, p.name, p.client_name, p.status
-         FROM projects p
-         LEFT JOIN project_members pm ON pm.project_id = p.id
-         WHERE (? = 1 OR pm.user_id = ?)
-           AND (p.name LIKE ? OR p.client_name LIKE ?)
-         LIMIT 6`
+    const employees = usersSnap.docs
+      .map((uDoc) => {
+        const p = profiles.get(uDoc.id) || {};
+        const deptId = p.departmentId ? String(p.departmentId) : "";
+        return {
+          id: uDoc.id,
+          full_name: String(p.fullName || ""),
+          designation: String(p.designation || ""),
+          employee_code: String(p.employeeCode || ""),
+          department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+        };
+      })
+      .filter((e) =>
+        `${e.full_name} ${e.designation} ${e.employee_code}`.toLowerCase().includes(q)
       )
-      .all(canManageProjects ? 1 : 0, req.user!.id, like, like);
+      .slice(0, 6);
+
+    const projectNameMap = new Map(projectsSnap.docs.map((d) => [d.id, String(d.data()?.name || "")]));
+
+    const tasks = tasksSnap.docs
+      .map((d) => {
+        const t = d.data() || {};
+        const pid = t.projectId ? String(t.projectId) : "";
+        return {
+          id: d.id,
+          title: String(t.title || ""),
+          status: String(t.status || "todo"),
+          project_name: pid ? projectNameMap.get(pid) || null : null,
+        };
+      })
+      .filter((t) => t.title.toLowerCase().includes(q))
+      .slice(0, 6);
+
+    const myProjectIds = new Set(myMemSnap.docs.map((d) => String(d.data()?.projectId || "")));
+    const projects = projectsSnap.docs
+      .filter((d) => canManageProjects || myProjectIds.has(d.id) || d.data()?.managerId === req.user!.uid)
+      .map((d) => {
+        const p = d.data() || {};
+        return {
+          id: d.id,
+          name: String(p.name || ""),
+          client_name: String(p.clientName || ""),
+          status: String(p.status || "active"),
+        };
+      })
+      .filter((p) => `${p.name} ${p.client_name}`.toLowerCase().includes(q))
+      .slice(0, 6);
 
     res.json({ employees, tasks, projects });
   });
 
-  // Settings & Reference Metadata (departments + RBAC matrix for Admin)
-  router.get("/settings/meta", requireAuth, (req, res) => {
-    const departments = db
-      .prepare(`SELECT id, name, description FROM departments ORDER BY name ASC`)
-      .all();
-
-    const roles = db
-      .prepare(`SELECT id, slug, name, description FROM roles ORDER BY id ASC`)
-      .all() as Array<{ id: number; slug: string; name: string; description: string }>;
-
+  // Settings & Reference Metadata
+  router.get("/settings/meta", requireAuth, async (req, res) => {
     const canManageSettings = req.user!.permissions.has("settings.manage");
     const canViewAudit = req.user!.permissions.has("audit.view");
 
-    const permissionsMatrix = canManageSettings
-      ? roles.map((r) => ({
+    const [deptsSnap, rolesSnap, companySettings] = await Promise.all([
+      db.collection(COLLECTIONS.departments).orderBy("name", "asc").get(),
+      db.collection(COLLECTIONS.roles).orderBy("order", "asc").get(),
+      getCompanySettings(db),
+    ]);
+
+    const departments = deptsSnap.docs.map((d) => ({
+      id: d.id,
+      name: String(d.data()?.name || ""),
+      description: String(d.data()?.description || ""),
+    }));
+
+    const roles = rolesSnap.docs.map((d) => ({
+      id: d.id,
+      slug: String(d.data()?.slug || d.id),
+      name: String(d.data()?.name || d.id),
+      description: String(d.data()?.description || ""),
+    }));
+
+    let permissionsMatrix: Array<Record<string, unknown>> | null = null;
+    let allPermissions: Array<{ key: string; category: string; description: string }> | null = null;
+
+    if (canManageSettings) {
+      const [permsSnap, rpSnap] = await Promise.all([
+        db.collection(COLLECTIONS.permissions).get(),
+        db.collection(COLLECTIONS.rolePermissions).get(),
+      ]);
+      const permByKey = new Map(
+        permsSnap.docs.map((d) => {
+          const p = d.data() || {};
+          return [
+            String(p.key || d.id),
+            {
+              key: String(p.key || d.id),
+              category: String(p.category || ""),
+              description: String(p.description || ""),
+            },
+          ];
+        })
+      );
+      allPermissions = Array.from(permByKey.values()).sort(
+        (a, b) => a.category.localeCompare(b.category) || a.key.localeCompare(b.key)
+      );
+
+      permissionsMatrix = roles.map((r) => {
+        const keys = rpSnap.docs
+          .filter((d) => d.data()?.roleSlug === r.slug)
+          .map((d) => String(d.data()?.permissionKey || ""))
+          .filter((k) => permByKey.has(k));
+        return {
           ...r,
-          permissions: db
-            .prepare(
-              `SELECT p.key, p.category, p.description
-               FROM role_permissions rp
-               JOIN permissions p ON p.id = rp.permission_id
-               WHERE rp.role_id = ?
-               ORDER BY p.category, p.key`
-            )
-            .all(r.id),
-        }))
-      : null;
+          permissions: keys
+            .map((k) => permByKey.get(k)!)
+            .sort((a, b) => a.category.localeCompare(b.category) || a.key.localeCompare(b.key)),
+        };
+      });
+    }
 
-    const auditLogs = canViewAudit
-      ? db
-          .prepare(
-            `SELECT al.id, al.action, al.target_type, al.target_id, al.details_json, al.created_at,
-                    ep.full_name as actor_name
-             FROM audit_logs al
-             LEFT JOIN employee_profiles ep ON ep.user_id = al.actor_user_id
-             ORDER BY al.id DESC
-             LIMIT 30`
-          )
-          .all()
-      : null;
-
-    const settingsRows = db.prepare(`SELECT key, value FROM company_settings`).all() as Array<{
-      key: string;
-      value: string;
-    }>;
-    const companySettings = Object.fromEntries(settingsRows.map((s) => [s.key, s.value]));
-
-    const allPermissions = canManageSettings
-      ? db.prepare(`SELECT key, category, description FROM permissions ORDER BY category, key`).all()
-      : null;
+    let auditLogs: Array<Record<string, unknown>> | null = null;
+    if (canViewAudit) {
+      const auditSnap = await db
+        .collection(COLLECTIONS.auditLogs)
+        .orderBy("createdAt", "desc")
+        .limit(30)
+        .get();
+      const actorProfiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        auditSnap.docs.map((d) => String(d.data()?.actorUserId || "")).filter(Boolean)
+      );
+      auditLogs = auditSnap.docs.map((d) => {
+        const al = d.data() || {};
+        const aid = al.actorUserId ? String(al.actorUserId) : "";
+        return {
+          id: d.id,
+          action: String(al.action || ""),
+          target_type: String(al.targetType || ""),
+          target_id: String(al.targetId || ""),
+          details_json: JSON.stringify(al.details || {}),
+          created_at: toIsoString(al.createdAt),
+          actor_name: aid ? String(actorProfiles.get(aid)?.fullName || "") : null,
+        };
+      });
+    }
 
     res.json({
       departments,
@@ -169,99 +262,99 @@ export function createMiscRouter(db: DatabaseSync): Router {
     });
   });
 
-  // Update task status (strictly own tasks OR tasks.manage_all)
-  router.patch("/tasks/:id/status", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
+  // Update task status
+  router.patch("/tasks/:id/status", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
     const parsed = taskStatusSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid task status" });
+      res.status(400).json({ error: "Invalid task status." });
       return;
     }
 
-    const task = db
-      .prepare(`SELECT id, assignee_id, title, status FROM tasks WHERE id = ?`)
-      .get(taskId) as
-      | { id: number; assignee_id: number | null; title: string; status: string }
-      | undefined;
-
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+    const taskRef = db.collection(COLLECTIONS.tasks).doc(taskId);
+    const taskSnap = await taskRef.get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
 
+    const task = taskSnap.data() || {};
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
+    if (!canManageAll && task.assigneeId !== req.user!.uid) {
       res.status(403).json({ error: "Employees cannot change another employee's tasks." });
       return;
     }
 
     const nextStatus = parsed.data.status;
-    const completedAt = nextStatus === "completed" ? new Date().toISOString() : null;
-    db.prepare(
-      `UPDATE tasks SET status = ?, completed_at = ?, updated_at = datetime('now') WHERE id = ?`
-    ).run(nextStatus, completedAt, taskId);
-
-    logAudit(db, req.user!.id, "task.status_updated", "task", taskId, {
-      from: task.status,
-      to: nextStatus,
+    await taskRef.update({
+      status: nextStatus,
+      completedAt: nextStatus === "completed" ? serverTimestamp() : null,
+      updatedAt: serverTimestamp(),
     });
 
+    await logAudit(db, req.user!.uid, "task.status_updated", "task", taskId, {
+      from: String(task.status || "todo"),
+      to: nextStatus,
+    });
     res.json({ ok: true, status: nextStatus });
   });
 
-  // Leave approval / rejection from Manager Dashboard
-  router.post("/leaves/:id/decision", requirePermission("leaves.approve"), (req, res) => {
-    const leaveId = Number(req.params.id);
+  // Leave approval / rejection (transactional — prevents duplicate approvals)
+  router.post("/leaves/:id/decision", requirePermission("leaves.approve"), async (req, res) => {
+    const leaveId = String(req.params.id);
     const parsed = leaveDecisionSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid leave decision payload" });
+      res.status(400).json({ error: "Invalid leave decision payload." });
       return;
     }
 
-    const leave = db
-      .prepare(`SELECT id, user_id, status, leave_type, start_date, end_date FROM leave_requests WHERE id = ?`)
-      .get(leaveId) as
-      | {
-          id: number;
-          user_id: number;
-          status: string;
-          leave_type: string;
-          start_date: string;
-          end_date: string;
-        }
-      | undefined;
+    const leaveRef = db.collection(COLLECTIONS.leaveRequests).doc(leaveId);
+    let leaveData: Record<string, unknown> = {};
 
-    if (!leave) {
-      res.status(404).json({ error: "Leave request not found" });
-      return;
+    try {
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(leaveRef);
+        if (!snap.exists) throw new Error("NOT_FOUND");
+        leaveData = snap.data() || {};
+        if (leaveData.status !== "pending") throw new Error("ALREADY_REVIEWED");
+        tx.update(leaveRef, {
+          status: parsed.data.decision,
+          reviewedBy: req.user!.uid,
+          reviewerRemarks: parsed.data.remarks,
+          reviewedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "NOT_FOUND") {
+        res.status(404).json({ error: "Leave request not found." });
+        return;
+      }
+      if (err instanceof Error && err.message === "ALREADY_REVIEWED") {
+        res.status(409).json({ error: "Leave request has already been reviewed." });
+        return;
+      }
+      throw err;
     }
 
-    if (leave.status !== "pending") {
-      res.status(409).json({ error: "Leave request has already been reviewed." });
-      return;
+    const recipientUid = String(leaveData.userId || "");
+    if (recipientUid) {
+      await createNotification(db, {
+        userId: recipientUid,
+        type: "leave_decision",
+        title: `Leave request ${parsed.data.decision}`,
+        body: `Your ${String(leaveData.leaveType || "leave")} (${String(leaveData.startDate)} to ${String(leaveData.endDate)}) was ${parsed.data.decision}.${
+          parsed.data.remarks ? ` Remarks: ${parsed.data.remarks}` : ""
+        }`,
+        link: "/leaves",
+        emailEventType: parsed.data.decision === "approved" ? "leave_approved" : "leave_rejected",
+        emailIdempotencyKey: `leave:${leaveId}:${parsed.data.decision}`,
+      });
     }
 
-    db.prepare(
-      `UPDATE leave_requests
-       SET status = ?, reviewed_by = ?, reviewer_remarks = ?, reviewed_at = datetime('now')
-       WHERE id = ?`
-    ).run(parsed.data.decision, req.user!.id, parsed.data.remarks, leaveId);
-
-    db.prepare(
-      `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-       VALUES (?, 'leave_decision', ?, ?, '/', 0, 0)`
-    ).run(
-      leave.user_id,
-      `Leave request ${parsed.data.decision}`,
-      `Your ${leave.leave_type} (${leave.start_date} to ${leave.end_date}) was ${parsed.data.decision}.${
-        parsed.data.remarks ? ` Remarks: ${parsed.data.remarks}` : ""
-      }`
-    );
-
-    logAudit(db, req.user!.id, `leave.${parsed.data.decision}`, "leave_request", leaveId, {
+    await logAudit(db, req.user!.uid, `leave.${parsed.data.decision}`, "leave_request", leaveId, {
       remarks: parsed.data.remarks,
     });
-
     res.json({ ok: true, status: parsed.data.decision });
   });
 

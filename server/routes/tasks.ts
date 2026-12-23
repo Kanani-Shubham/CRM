@@ -1,14 +1,16 @@
-import type { DatabaseSync } from "node:sqlite";
 import { Router } from "express";
 import { z } from "zod";
-import { requireAuth } from "../auth.js";
-import { logAudit } from "../db.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import { COLLECTIONS, getDocsByIds, serverTimestamp, toIsoOrNull, toIsoString } from "../firebase/firestore.js";
+import { createNotification } from "../firebase/notifications.js";
+import { requireAuth } from "../middleware/firebaseAuth.js";
 
 const createTaskSchema = z.object({
   title: z.string().min(2).max(160),
   description: z.string().max(1500).optional().default(""),
-  projectId: z.number().int().positive().nullable().optional(),
-  assigneeId: z.number().int().positive().nullable().optional(),
+  projectId: z.string().min(1).nullable().optional(),
+  assigneeId: z.string().min(1).nullable().optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional().default("medium"),
   status: z
     .enum(["todo", "in_progress", "under_review", "revision_required", "completed"])
@@ -30,6 +32,7 @@ const commentSchema = z.object({
 });
 
 const updateTaskDetailsSchema = z.object({
+  title: z.string().min(2).max(160).optional(),
   rawFootageLink: z.string().max(400).optional(),
   referenceVideoLink: z.string().max(400).optional(),
   scriptLink: z.string().max(400).optional(),
@@ -40,175 +43,236 @@ const updateTaskDetailsSchema = z.object({
   description: z.string().max(1500).optional(),
   priority: z.enum(["low", "medium", "high", "urgent"]).optional(),
   dueDate: z.string().nullable().optional(),
+  assigneeId: z.string().min(1).nullable().optional(),
 });
 
 const checklistCreateSchema = z.object({
   label: z.string().min(1).max(200),
 });
 
-export function createTasksRouter(db: DatabaseSync): Router {
-  const router = Router();
+const PRIORITY_RANK: Record<string, number> = { urgent: 1, high: 2, medium: 3, low: 4 };
 
-  // List tasks (Admin/Manager see all; Employees see ONLY their own assigned tasks)
-  router.get("/", requireAuth, (req, res) => {
+export function createTasksRouter(services: FirebaseAdminServices): Router {
+  const router = Router();
+  const { db } = services;
+
+  router.get("/", requireAuth, async (req, res) => {
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
     const canManageProjects = req.user!.permissions.has("projects.manage");
-    const projectId = req.query.projectId ? Number(req.query.projectId) : null;
-    const assigneeId = req.query.assigneeId ? Number(req.query.assigneeId) : null;
+    const projectIdFilter = typeof req.query.projectId === "string" ? req.query.projectId : "";
+    const assigneeIdFilter = typeof req.query.assigneeId === "string" ? req.query.assigneeId : "";
 
-    const rows = db
-      .prepare(
-        `SELECT t.id, t.project_id, t.title, t.description, t.assignee_id, t.created_by,
-                t.priority, t.status, t.start_date, t.due_date, t.completed_at,
-                t.raw_footage_link, t.reference_video_link, t.script_link,
-                t.aspect_ratio, t.export_format, t.client_feedback, t.final_delivery_link,
-                t.created_at, t.updated_at,
-                p.name as project_name, p.client_name,
-                ep.full_name as assignee_name, ep.designation as assignee_designation,
-                COALESCE(d.name, 'Unassigned') as assignee_department
-         FROM tasks t
-         LEFT JOIN projects p ON p.id = t.project_id
-         LEFT JOIN employee_profiles ep ON ep.user_id = t.assignee_id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         ORDER BY
-           CASE t.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END,
-           CASE WHEN t.due_date IS NULL THEN 1 ELSE 0 END,
-           t.due_date ASC,
-           t.id DESC`
-      )
-      .all() as Array<{
-      id: number;
-      project_id: number | null;
-      title: string;
-      description: string;
-      assignee_id: number | null;
-      created_by: number | null;
-      priority: string;
-      status: string;
-      start_date: string | null;
-      due_date: string | null;
-      completed_at: string | null;
-      raw_footage_link: string;
-      reference_video_link: string;
-      script_link: string;
-      aspect_ratio: string;
-      export_format: string;
-      client_feedback: string;
-      final_delivery_link: string;
-      created_at: string;
-      updated_at: string;
-      project_name: string | null;
-      client_name: string | null;
-      assignee_name: string | null;
-      assignee_designation: string | null;
-      assignee_department: string;
-    }>;
+    const tasksSnap = canManageAll
+      ? await db.collection(COLLECTIONS.tasks).get()
+      : await db.collection(COLLECTIONS.tasks).where("assigneeId", "==", req.user!.uid).get();
 
-    const visible = rows.filter((t) => {
-      if (projectId && t.project_id !== projectId) return false;
-      if (assigneeId && t.assignee_id !== assigneeId) return false;
-      if (canManageAll) return true;
-      return t.assignee_id === req.user!.id;
+    const filteredDocs = tasksSnap.docs.filter((d) => {
+      const t = d.data() || {};
+      if (projectIdFilter && t.projectId !== projectIdFilter) return false;
+      if (assigneeIdFilter && t.assigneeId !== assigneeIdFilter) return false;
+      return true;
     });
 
-    const tasks = visible.map((t) => ({
-      ...t,
-      canEditStatus: canManageAll || t.assignee_id === req.user!.id,
-    }));
+    const projectIds = filteredDocs.map((d) => String(d.data()?.projectId || "")).filter(Boolean);
+    const assigneeIds = filteredDocs.map((d) => String(d.data()?.assigneeId || "")).filter(Boolean);
 
-    const projects = canManageProjects
-      ? db.prepare(`SELECT id, name, client_name FROM projects ORDER BY name ASC`).all()
-      : db
-          .prepare(
-            `SELECT DISTINCT p.id, p.name, p.client_name
-             FROM projects p
-             LEFT JOIN project_members pm ON pm.project_id = p.id
-             WHERE pm.user_id = ? OR p.manager_id = ?
-             ORDER BY p.name ASC`
-          )
-          .all(req.user!.id, req.user!.id);
+    const [projectMap, assigneeMap, deptsSnap] = await Promise.all([
+      getDocsByIds(db, COLLECTIONS.projects, projectIds),
+      getDocsByIds(db, COLLECTIONS.employeeProfiles, assigneeIds),
+      db.collection(COLLECTIONS.departments).get(),
+    ]);
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
 
-    const assignees = canManageAll
-      ? db
-          .prepare(
-            `SELECT u.id, ep.full_name, ep.designation, COALESCE(d.name, 'Unassigned') as department_name
-             FROM users u
-             JOIN employee_profiles ep ON ep.user_id = u.id
-             LEFT JOIN departments d ON d.id = ep.department_id
-             WHERE u.is_active = 1
-             ORDER BY ep.full_name ASC`
-          )
-          .all()
-      : [];
+    const tasks = filteredDocs
+      .map((d) => {
+        const t = d.data() || {};
+        const pid = t.projectId ? String(t.projectId) : null;
+        const aid = t.assigneeId ? String(t.assigneeId) : null;
+        const proj = pid ? projectMap.get(pid) : undefined;
+        const asg = aid ? assigneeMap.get(aid) : undefined;
+        const deptId = asg?.departmentId ? String(asg.departmentId) : "";
+        return {
+          id: d.id,
+          project_id: pid,
+          title: String(t.title || ""),
+          description: String(t.description || ""),
+          assignee_id: aid,
+          created_by: t.createdBy ? String(t.createdBy) : null,
+          priority: String(t.priority || "medium"),
+          status: String(t.status || "todo"),
+          start_date: t.startDate ? String(t.startDate) : null,
+          due_date: t.dueDate ? String(t.dueDate) : null,
+          completed_at: toIsoOrNull(t.completedAt),
+          raw_footage_link: String(t.rawFootageLink || ""),
+          reference_video_link: String(t.referenceVideoLink || ""),
+          script_link: String(t.scriptLink || ""),
+          aspect_ratio: String(t.aspectRatio || ""),
+          export_format: String(t.exportFormat || ""),
+          client_feedback: String(t.clientFeedback || ""),
+          final_delivery_link: String(t.finalDeliveryLink || ""),
+          created_at: toIsoString(t.createdAt),
+          updated_at: toIsoString(t.updatedAt),
+          project_name: proj ? String(proj.name || "") : null,
+          client_name: proj ? String(proj.clientName || "") : null,
+          assignee_name: asg ? String(asg.fullName || "") : null,
+          assignee_designation: asg ? String(asg.designation || "") : null,
+          assignee_department: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+          canEditStatus: canManageAll || aid === req.user!.uid,
+        };
+      })
+      .sort((a, b) => {
+        const pr = (PRIORITY_RANK[a.priority] || 4) - (PRIORITY_RANK[b.priority] || 4);
+        if (pr !== 0) return pr;
+        if (!a.due_date && b.due_date) return 1;
+        if (a.due_date && !b.due_date) return -1;
+        return (a.due_date || "").localeCompare(b.due_date || "");
+      });
+
+    let projects: Array<{ id: string; name: string; client_name: string }> = [];
+    if (canManageProjects) {
+      const pSnap = await db.collection(COLLECTIONS.projects).orderBy("name", "asc").get();
+      projects = pSnap.docs.map((d) => ({
+        id: d.id,
+        name: String(d.data()?.name || ""),
+        client_name: String(d.data()?.clientName || ""),
+      }));
+    } else {
+      const memSnap = await db
+        .collection(COLLECTIONS.projectMembers)
+        .where("userId", "==", req.user!.uid)
+        .get();
+      const pids = memSnap.docs.map((d) => String(d.data()?.projectId || "")).filter(Boolean);
+      const pMap = await getDocsByIds(db, COLLECTIONS.projects, pids);
+      projects = Array.from(pMap.values())
+        .map((p) => ({
+          id: String(p.id),
+          name: String(p.name || ""),
+          client_name: String(p.clientName || ""),
+        }))
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }
+
+    let assignees: Array<{ id: string; full_name: string; designation: string; department_name: string }> = [];
+    if (canManageAll) {
+      const uSnap = await db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get();
+      const profiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        uSnap.docs.map((d) => d.id)
+      );
+      assignees = uSnap.docs
+        .map((d) => {
+          const p = profiles.get(d.id) || {};
+          const deptId = p.departmentId ? String(p.departmentId) : "";
+          return {
+            id: d.id,
+            full_name: String(p.fullName || d.data()?.displayName || ""),
+            designation: String(p.designation || ""),
+            department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+          };
+        })
+        .sort((a, b) => a.full_name.localeCompare(b.full_name));
+    }
 
     res.json({ tasks, projects, assignees, canManageAll });
   });
 
-  // Get single task + comments
-  router.get("/:id", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
-    const task = db
-      .prepare(
-        `SELECT t.*, p.name as project_name, ep.full_name as assignee_name, ep.designation as assignee_designation
-         FROM tasks t
-         LEFT JOIN projects p ON p.id = t.project_id
-         LEFT JOIN employee_profiles ep ON ep.user_id = t.assignee_id
-         WHERE t.id = ?`
-      )
-      .get(taskId) as
-      | (Record<string, unknown> & { assignee_id: number | null; project_id: number | null })
-      | undefined;
-
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+  router.get("/:id", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
+    const taskSnap = await db.collection(COLLECTIONS.tasks).doc(taskId).get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
 
+    const t = taskSnap.data() || {};
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
-
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
+    if (!canManageAll && t.assigneeId !== req.user!.uid) {
       res.status(403).json({ error: "Access restricted to your assigned tasks." });
       return;
     }
 
-    const comments = db
-      .prepare(
-        `SELECT tc.id, tc.body, tc.created_at, ep.full_name as author_name, ep.designation as author_designation
-         FROM task_comments tc
-         JOIN employee_profiles ep ON ep.user_id = tc.user_id
-         WHERE tc.task_id = ?
-         ORDER BY tc.created_at ASC`
-      )
-      .all(taskId);
+    const [commentsSnap, checklistsSnap, activitySnap, projMap] = await Promise.all([
+      db.collection(COLLECTIONS.taskComments).where("taskId", "==", taskId).get(),
+      db.collection(COLLECTIONS.taskChecklists).where("taskId", "==", taskId).get(),
+      db
+        .collection(COLLECTIONS.auditLogs)
+        .where("targetType", "==", "task")
+        .where("targetId", "==", taskId)
+        .get(),
+      t.projectId
+        ? getDocsByIds(db, COLLECTIONS.projects, [String(t.projectId)])
+        : Promise.resolve(new Map<string, Record<string, unknown>>()),
+    ]);
 
-    const checklists = db
-      .prepare(`SELECT id, label, is_done FROM task_checklists WHERE task_id = ? ORDER BY id ASC`)
-      .all(taskId);
+    const profileIds = Array.from(
+      new Set([
+        String(t.assigneeId || ""),
+        ...commentsSnap.docs.map((d) => String(d.data()?.userId || "")),
+        ...activitySnap.docs.map((d) => String(d.data()?.actorUserId || "")),
+      ])
+    ).filter(Boolean);
+    const profiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, profileIds);
 
-    const activity = db
-      .prepare(
-        `SELECT al.id, al.action, al.details_json, al.created_at, ep.full_name as actor_name
-         FROM audit_logs al
-         LEFT JOIN employee_profiles ep ON ep.user_id = al.actor_user_id
-         WHERE al.target_type = 'task' AND al.target_id = ?
-         ORDER BY al.id DESC
-         LIMIT 20`
-      )
-      .all(String(taskId));
+    const pid = t.projectId ? String(t.projectId) : null;
+    const aid = t.assigneeId ? String(t.assigneeId) : null;
+    const asg = aid ? profiles.get(aid) : undefined;
 
     res.json({
       task: {
-        ...task,
-        canEditStatus: canManageAll || task.assignee_id === req.user!.id,
+        id: taskId,
+        project_id: pid,
+        project_name: pid && projMap.has(pid) ? String(projMap.get(pid)?.name || "") : null,
+        title: String(t.title || ""),
+        description: String(t.description || ""),
+        assignee_id: aid,
+        assignee_name: asg ? String(asg.fullName || "") : null,
+        assignee_designation: asg ? String(asg.designation || "") : null,
+        priority: String(t.priority || "medium"),
+        status: String(t.status || "todo"),
+        start_date: t.startDate ? String(t.startDate) : null,
+        due_date: t.dueDate ? String(t.dueDate) : null,
+        completed_at: toIsoOrNull(t.completedAt),
+        raw_footage_link: String(t.rawFootageLink || ""),
+        reference_video_link: String(t.referenceVideoLink || ""),
+        script_link: String(t.scriptLink || ""),
+        aspect_ratio: String(t.aspectRatio || ""),
+        export_format: String(t.exportFormat || ""),
+        client_feedback: String(t.clientFeedback || ""),
+        final_delivery_link: String(t.finalDeliveryLink || ""),
+        canEditStatus: canManageAll || aid === req.user!.uid,
       },
-      comments,
-      checklists,
-      activity,
+      comments: commentsSnap.docs.map((d) => {
+        const c = d.data() || {};
+        const cp = profiles.get(String(c.userId || "")) || {};
+        return {
+          id: d.id,
+          body: String(c.body || ""),
+          created_at: toIsoString(c.createdAt),
+          author_name: String(cp.fullName || ""),
+          author_designation: String(cp.designation || ""),
+        };
+      }),
+      checklists: checklistsSnap.docs.map((d) => ({
+        id: d.id,
+        label: String(d.data()?.label || ""),
+        is_done: d.data()?.isDone ? 1 : 0,
+      })),
+      activity: activitySnap.docs.map((d) => {
+        const al = d.data() || {};
+        const ap = al.actorUserId ? profiles.get(String(al.actorUserId)) : undefined;
+        return {
+          id: d.id,
+          action: String(al.action || ""),
+          details_json: JSON.stringify(al.details || {}),
+          created_at: toIsoString(al.createdAt),
+          actor_name: ap ? String(ap.fullName || "") : null,
+        };
+      }),
     });
   });
 
-  // Create task (tasks.manage_all only)
-  router.post("/", requireAuth, (req, res) => {
+  router.post("/", requireAuth, async (req, res) => {
     if (!req.user!.permissions.has("tasks.manage_all")) {
       res.status(403).json({ error: "Only Admins or Managers can create and assign tasks." });
       return;
@@ -216,195 +280,199 @@ export function createTasksRouter(db: DatabaseSync): Router {
 
     const parsed = createTaskSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid task payload" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid task payload." });
       return;
     }
 
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO tasks (
-          project_id, title, description, assignee_id, created_by, priority, status,
-          start_date, due_date, raw_footage_link, reference_video_link, script_link,
-          aspect_ratio, export_format, client_feedback, final_delivery_link, is_demo
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        d.projectId ?? null,
-        d.title.trim(),
-        d.description,
-        d.assigneeId ?? null,
-        req.user!.id,
-        d.priority,
-        d.status,
-        d.startDate ?? null,
-        d.dueDate ?? null,
-        d.rawFootageLink,
-        d.referenceVideoLink,
-        d.scriptLink,
-        d.aspectRatio,
-        d.exportFormat,
-        d.clientFeedback,
-        d.finalDeliveryLink
-      );
-
-    const taskId = Number(insert.lastInsertRowid);
-    if (d.assigneeId && d.assigneeId !== req.user!.id) {
-      db.prepare(
-        `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-         VALUES (?, 'task_assigned', 'New task assigned', ?, '/tasks', 0, 0)`
-      ).run(d.assigneeId, `You were assigned "${d.title.trim()}".`);
-    }
-
-    logAudit(db, req.user!.id, "task.created", "task", taskId, {
-      title: d.title,
-      assigneeId: d.assigneeId,
+    const taskRef = await db.collection(COLLECTIONS.tasks).add({
+      projectId: d.projectId ?? null,
+      title: d.title.trim(),
+      description: d.description,
+      assigneeId: d.assigneeId ?? null,
+      createdBy: req.user!.uid,
+      priority: d.priority,
+      status: d.status,
+      startDate: d.startDate ?? null,
+      dueDate: d.dueDate ?? null,
+      completedAt: d.status === "completed" ? serverTimestamp() : null,
+      rawFootageLink: d.rawFootageLink,
+      referenceVideoLink: d.referenceVideoLink,
+      scriptLink: d.scriptLink,
+      aspectRatio: d.aspectRatio,
+      exportFormat: d.exportFormat,
+      clientFeedback: d.clientFeedback,
+      finalDeliveryLink: d.finalDeliveryLink,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
     });
 
-    res.status(201).json({ id: taskId });
+    if (d.assigneeId && d.assigneeId !== req.user!.uid) {
+      await createNotification(db, {
+        userId: d.assigneeId,
+        type: "task_assigned",
+        title: "New task assigned",
+        body: `You were assigned "${d.title.trim()}".`,
+        link: `/tasks/${taskRef.id}`,
+        emailEventType: "task_assigned",
+        emailIdempotencyKey: `task:${taskRef.id}:${d.assigneeId}`,
+      });
+    }
+
+    await logAudit(db, req.user!.uid, "task.created", "task", taskRef.id, {
+      title: d.title,
+      assigneeId: d.assigneeId ?? null,
+    });
+    res.status(201).json({ id: taskRef.id });
   });
 
-  // Add comment to task
-  router.post("/:id/comments", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
+  router.post("/:id/comments", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
     const parsed = commentSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: "Comment cannot be empty." });
       return;
     }
 
-    const task = db
-      .prepare(`SELECT id, assignee_id, project_id FROM tasks WHERE id = ?`)
-      .get(taskId) as { id: number; assignee_id: number | null; project_id: number | null } | undefined;
-
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+    const taskSnap = await db.collection(COLLECTIONS.tasks).doc(taskId).get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
 
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
-
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
-      res.status(403).json({ error: "Permission denied" });
+    if (!canManageAll && taskSnap.data()?.assigneeId !== req.user!.uid) {
+      res.status(403).json({ error: "Permission denied." });
       return;
     }
 
-    db.prepare(`INSERT INTO task_comments (task_id, user_id, body) VALUES (?, ?, ?)`).run(
+    const ref = await db.collection(COLLECTIONS.taskComments).add({
       taskId,
-      req.user!.id,
-      parsed.data.body.trim()
-    );
-
-    res.status(201).json({ ok: true });
+      userId: req.user!.uid,
+      body: parsed.data.body.trim(),
+      createdAt: serverTimestamp(),
+    });
+    res.status(201).json({ ok: true, id: ref.id });
   });
 
-  // Update task production links & specs (assignee or tasks.manage_all)
-  router.patch("/:id", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
+  router.patch("/:id", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
     const parsed = updateTaskDetailsSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid task update payload" });
+      res.status(400).json({ error: "Invalid task update payload." });
       return;
     }
 
-    const task = db
-      .prepare(`SELECT id, assignee_id FROM tasks WHERE id = ?`)
-      .get(taskId) as { id: number; assignee_id: number | null } | undefined;
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+    const taskRef = db.collection(COLLECTIONS.tasks).doc(taskId);
+    const taskSnap = await taskRef.get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
 
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
-      res.status(403).json({ error: "Permission denied" });
+    if (!canManageAll && taskSnap.data()?.assigneeId !== req.user!.uid) {
+      res.status(403).json({ error: "Permission denied." });
       return;
     }
 
     const d = parsed.data;
-    db.prepare(
-      `UPDATE tasks SET
-         raw_footage_link = COALESCE(?, raw_footage_link),
-         reference_video_link = COALESCE(?, reference_video_link),
-         script_link = COALESCE(?, script_link),
-         aspect_ratio = COALESCE(?, aspect_ratio),
-         export_format = COALESCE(?, export_format),
-         client_feedback = COALESCE(?, client_feedback),
-         final_delivery_link = COALESCE(?, final_delivery_link),
-         description = COALESCE(?, description),
-         priority = COALESCE(?, priority),
-         due_date = COALESCE(?, due_date),
-         updated_at = datetime('now')
-       WHERE id = ?`
-    ).run(
-      d.rawFootageLink ?? null,
-      d.referenceVideoLink ?? null,
-      d.scriptLink ?? null,
-      d.aspectRatio ?? null,
-      d.exportFormat ?? null,
-      d.clientFeedback ?? null,
-      d.finalDeliveryLink ?? null,
-      d.description ?? null,
-      d.priority ?? null,
-      d.dueDate ?? null,
-      taskId
-    );
+    const updates: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (d.rawFootageLink !== undefined) updates.rawFootageLink = d.rawFootageLink;
+    if (d.referenceVideoLink !== undefined) updates.referenceVideoLink = d.referenceVideoLink;
+    if (d.scriptLink !== undefined) updates.scriptLink = d.scriptLink;
+    if (d.aspectRatio !== undefined) updates.aspectRatio = d.aspectRatio;
+    if (d.exportFormat !== undefined) updates.exportFormat = d.exportFormat;
+    if (d.clientFeedback !== undefined) updates.clientFeedback = d.clientFeedback;
+    if (d.finalDeliveryLink !== undefined) updates.finalDeliveryLink = d.finalDeliveryLink;
+    if (d.description !== undefined) updates.description = d.description;
+    if (d.priority !== undefined && canManageAll) updates.priority = d.priority;
+    if (d.dueDate !== undefined && canManageAll) updates.dueDate = d.dueDate;
+    if (d.title !== undefined && canManageAll) updates.title = d.title.trim();
+    if (d.assigneeId !== undefined && canManageAll) updates.assigneeId = d.assigneeId;
 
-    logAudit(db, req.user!.id, "task.updated", "task", taskId, { fields: Object.keys(d) });
+    await taskRef.update(updates);
+    await logAudit(db, req.user!.uid, "task.updated", "task", taskId, { fields: Object.keys(d) });
     res.json({ ok: true });
   });
 
-  // Checklists
-  router.post("/:id/checklists", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
-    const parsed = checklistCreateSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: "Checklist item label required" });
+  router.delete("/:id", requireAuth, async (req, res) => {
+    if (!req.user!.permissions.has("tasks.manage_all")) {
+      res.status(403).json({ error: "Only Admins or Managers can delete tasks." });
       return;
     }
-    const task = db.prepare(`SELECT id, assignee_id FROM tasks WHERE id = ?`).get(taskId) as
-      | { id: number; assignee_id: number | null }
-      | undefined;
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+    const taskId = String(req.params.id);
+    const taskRef = db.collection(COLLECTIONS.tasks).doc(taskId);
+    const snap = await taskRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
-    const canManageAll = req.user!.permissions.has("tasks.manage_all");
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
-      res.status(403).json({ error: "Permission denied" });
-      return;
-    }
-    const insert = db
-      .prepare(`INSERT INTO task_checklists (task_id, label, is_done) VALUES (?, ?, 0)`)
-      .run(taskId, parsed.data.label.trim());
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+
+    const [commentsSnap, checklistsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.taskComments).where("taskId", "==", taskId).get(),
+      db.collection(COLLECTIONS.taskChecklists).where("taskId", "==", taskId).get(),
+    ]);
+    const batch = db.batch();
+    for (const c of commentsSnap.docs) batch.delete(c.ref);
+    for (const c of checklistsSnap.docs) batch.delete(c.ref);
+    batch.delete(taskRef);
+    await batch.commit();
+
+    await logAudit(db, req.user!.uid, "task.deleted", "task", taskId, {
+      title: String(snap.data()?.title || ""),
+    });
+    res.json({ ok: true });
   });
 
-  router.patch("/:id/checklists/:cid", requireAuth, (req, res) => {
-    const taskId = Number(req.params.id);
-    const cid = Number(req.params.cid);
-    const task = db.prepare(`SELECT id, assignee_id FROM tasks WHERE id = ?`).get(taskId) as
-      | { id: number; assignee_id: number | null }
-      | undefined;
-    if (!task) {
-      res.status(404).json({ error: "Task not found" });
+  router.post("/:id/checklists", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
+    const parsed = checklistCreateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Checklist item label required." });
+      return;
+    }
+    const taskSnap = await db.collection(COLLECTIONS.tasks).doc(taskId).get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
     const canManageAll = req.user!.permissions.has("tasks.manage_all");
-    if (!canManageAll && task.assignee_id !== req.user!.id) {
-      res.status(403).json({ error: "Permission denied" });
+    if (!canManageAll && taskSnap.data()?.assigneeId !== req.user!.uid) {
+      res.status(403).json({ error: "Permission denied." });
       return;
     }
-    const item = db
-      .prepare(`SELECT is_done FROM task_checklists WHERE id = ? AND task_id = ?`)
-      .get(cid, taskId) as { is_done: number } | undefined;
-    if (!item) {
-      res.status(404).json({ error: "Checklist item not found" });
+    const ref = await db.collection(COLLECTIONS.taskChecklists).add({
+      taskId,
+      label: parsed.data.label.trim(),
+      isDone: false,
+      createdAt: serverTimestamp(),
+    });
+    res.status(201).json({ id: ref.id });
+  });
+
+  router.patch("/:id/checklists/:cid", requireAuth, async (req, res) => {
+    const taskId = String(req.params.id);
+    const cid = String(req.params.cid);
+    const taskSnap = await db.collection(COLLECTIONS.tasks).doc(taskId).get();
+    if (!taskSnap.exists) {
+      res.status(404).json({ error: "Task not found." });
       return;
     }
-    const nextDone = item.is_done === 1 ? 0 : 1;
-    db.prepare(`UPDATE task_checklists SET is_done = ? WHERE id = ?`).run(nextDone, cid);
-    res.json({ ok: true, is_done: nextDone });
+    const canManageAll = req.user!.permissions.has("tasks.manage_all");
+    if (!canManageAll && taskSnap.data()?.assigneeId !== req.user!.uid) {
+      res.status(403).json({ error: "Permission denied." });
+      return;
+    }
+    const cRef = db.collection(COLLECTIONS.taskChecklists).doc(cid);
+    const cSnap = await cRef.get();
+    if (!cSnap.exists || cSnap.data()?.taskId !== taskId) {
+      res.status(404).json({ error: "Checklist item not found." });
+      return;
+    }
+    const nextDone = !Boolean(cSnap.data()?.isDone);
+    await cRef.update({ isDone: nextDone });
+    res.json({ ok: true, is_done: nextDone ? 1 : 0 });
   });
 
   return router;

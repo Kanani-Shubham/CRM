@@ -16,13 +16,13 @@ interface PerformancePayload {
   personal: {
     totalTasks: number;
     completedCount: number;
-    onTimeRate: number;
+    onTimeRate: number | null;
     pendingCount: number;
     revisionCount: number;
     statusBreakdown: Array<{ stage: string; count: number }>;
   };
   teamSummary: Array<{
-    user_id: number;
+    user_id: string;
     full_name: string;
     designation: string;
     department_name: string;
@@ -87,7 +87,11 @@ export function PerformancePage() {
           <Card interactive>
             <p className="text-[13px] text-[var(--gs-muted)]">On-Time Completion</p>
             <p className="mt-2 text-[28px] font-semibold">
-              <AnimatedNumber value={data.personal.onTimeRate} suffix="%" />
+              {data.personal.onTimeRate === null ? (
+                "—"
+              ) : (
+                <AnimatedNumber value={data.personal.onTimeRate} suffix="%" />
+              )}
             </p>
           </Card>
         </StaggerItem>

@@ -9,6 +9,24 @@ export default defineConfig({
     alias: {
       "@": path.resolve(__dirname, "src"),
     },
+    dedupe: [
+      "firebase",
+      "@firebase/app",
+      "@firebase/auth",
+      "@firebase/firestore",
+      "@firebase/storage",
+      "@firebase/component",
+      "@firebase/util",
+    ],
+  },
+  optimizeDeps: {
+    include: [
+      "firebase/app",
+      "firebase/auth",
+      "firebase/firestore",
+      "firebase/storage",
+      "firebase/app-check",
+    ],
   },
   server: {
     port: 5173,

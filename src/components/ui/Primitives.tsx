@@ -1,7 +1,7 @@
 import { AnimatePresence, animate, motion, useReducedMotion } from "framer-motion";
 import { Loader2, X } from "lucide-react";
 import { useEffect, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
-import { getInitials } from "@/lib/api";
+import { fetchAuthorizedBlobUrl, getInitials } from "@/lib/api";
 
 export function cn(...classes: Array<string | false | null | undefined>) {
   return classes.filter(Boolean).join(" ");
@@ -142,10 +142,41 @@ export function Avatar({
     xl: "h-16 w-16 text-xl",
   };
 
-  if (src) {
+  const [resolvedSrc, setResolvedSrc] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    let revokeUrl = "";
+    if (!src) {
+      setResolvedSrc("");
+      return;
+    }
+    if (src.startsWith("/api/")) {
+      fetchAuthorizedBlobUrl(src)
+        .then((blobUrl) => {
+          if (!active) {
+            URL.revokeObjectURL(blobUrl);
+            return;
+          }
+          revokeUrl = blobUrl;
+          setResolvedSrc(blobUrl);
+        })
+        .catch(() => {
+          if (active) setResolvedSrc("");
+        });
+    } else {
+      setResolvedSrc(src);
+    }
+    return () => {
+      active = false;
+      if (revokeUrl) URL.revokeObjectURL(revokeUrl);
+    };
+  }, [src]);
+
+  if (resolvedSrc) {
     return (
       <img
-        src={src}
+        src={resolvedSrc}
         alt={name}
         className={cn("rounded-full object-cover border border-[var(--gs-border)]", sizes[size], className)}
       />

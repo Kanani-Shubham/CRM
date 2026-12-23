@@ -1,11 +1,28 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
-import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { Router } from "express";
 import { z } from "zod";
-import { requireAuth, requirePermission } from "../auth.js";
-import { logAudit } from "../db.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import {
+  COLLECTIONS,
+  getBusinessDate,
+  getDocsByIds,
+  serverTimestamp,
+  toIsoOrNull,
+  toIsoString,
+} from "../firebase/firestore.js";
+import { createNotification } from "../firebase/notifications.js";
+import {
+  buildManagedFileStoragePath,
+  deleteObjectQuietly,
+  downloadBufferFromStorage,
+  formatByteSize,
+  isAllowedMimeType,
+  MAX_UPLOAD_BYTES,
+  uploadBufferToStorage,
+} from "../firebase/storage.js";
+import { invalidateRolePermissionsCache, rolePermDocId } from "../firebase/taxonomy.js";
+import { requireAuth, requirePermission } from "../middleware/firebaseAuth.js";
 
 const announcementSchema = z.object({
   title: z.string().min(2).max(140),
@@ -17,6 +34,7 @@ const announcementSchema = z.object({
 const channelSchema = z.object({
   name: z.string().min(2).max(50),
   description: z.string().max(240).optional().default(""),
+  projectId: z.string().min(1).nullable().optional(),
 });
 
 const messageSchema = z.object({
@@ -30,7 +48,7 @@ const createFileSchema = z.object({
   name: z.string().min(2).max(160),
   fileType: z.enum(["video", "design", "document", "link"]).default("link"),
   storageUrl: z.string().min(4).max(500),
-  projectId: z.number().int().positive().nullable().optional(),
+  projectId: z.string().min(1).nullable().optional(),
   accessLevel: z.enum(["all", "manager_only"]).default("all"),
   sizeLabel: z.string().max(40).optional().default(""),
   notes: z.string().max(300).optional().default(""),
@@ -48,7 +66,7 @@ const uploadFileSchema = z.object({
   fileType: z.enum(["video", "design", "document", "link"]).default("document"),
   mimeType: z.string().min(3).max(120),
   base64Data: z.string().min(4),
-  projectId: z.number().int().positive().nullable().optional(),
+  projectId: z.string().min(1).nullable().optional(),
   accessLevel: z.enum(["all", "manager_only"]).default("all"),
   notes: z.string().max(300).optional().default(""),
 });
@@ -72,313 +90,427 @@ const prefsSchema = z.object({
   task_alerts: z.boolean(),
   leave_alerts: z.boolean(),
   announcement_alerts: z.boolean(),
+  theme: z.enum(["light", "dark"]).optional(),
+  atmosphere: z.enum(["tahoe", "mist", "aurora"]).optional(),
 });
 
 const toggleRolePermSchema = z.object({
-  roleId: z.number().int().positive(),
+  roleId: z.string().min(2),
   permissionKey: z.string().min(2),
   enabled: z.boolean(),
 });
 
-export function createWorkspaceRouter(db: DatabaseSync): Router {
-  const router = Router();
+async function userHasProjectAccess(
+  services: FirebaseAdminServices,
+  uid: string,
+  projectId: string
+): Promise<boolean> {
+  const [projSnap, memSnap] = await Promise.all([
+    services.db.collection(COLLECTIONS.projects).doc(projectId).get(),
+    services.db.collection(COLLECTIONS.projectMembers).doc(`${projectId}__${uid}`).get(),
+  ]);
+  if (!projSnap.exists) return false;
+  return projSnap.data()?.managerId === uid || memSnap.exists;
+}
 
-  // Page 13: Announcements
-  router.get("/announcements", requireAuth, (req, res) => {
-    const rows = db
-      .prepare(
-        `SELECT a.*, ep.full_name as author_name, ep.designation as author_designation
-         FROM announcements a
-         LEFT JOIN employee_profiles ep ON ep.user_id = a.author_id
-         ORDER BY a.is_pinned DESC, a.created_at DESC`
-      )
-      .all();
+export function createWorkspaceRouter(services: FirebaseAdminServices): Router {
+  const router = Router();
+  const { db, storage, storageBucket } = services;
+
+  // Announcements
+  router.get("/announcements", requireAuth, async (req, res) => {
+    const snap = await db.collection(COLLECTIONS.announcements).get();
+    const sortedDocs = [...snap.docs].sort((a, b) => {
+      const ap = a.data()?.isPinned ? 1 : 0;
+      const bp = b.data()?.isPinned ? 1 : 0;
+      if (ap !== bp) return bp - ap;
+      return toIsoString(b.data()?.createdAt).localeCompare(toIsoString(a.data()?.createdAt));
+    });
+
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      sortedDocs.map((d) => String(d.data()?.authorId || "")).filter(Boolean)
+    );
 
     res.json({
-      announcements: rows,
+      announcements: sortedDocs.map((d) => {
+        const a = d.data() || {};
+        const author = a.authorId ? profiles.get(String(a.authorId)) : undefined;
+        return {
+          id: d.id,
+          title: String(a.title || ""),
+          body: String(a.body || ""),
+          category: String(a.category || "company"),
+          is_pinned: a.isPinned ? 1 : 0,
+          created_at: toIsoString(a.createdAt),
+          author_name: author ? String(author.fullName || "") : null,
+          author_designation: author ? String(author.designation || "") : null,
+        };
+      }),
       canManage: req.user!.permissions.has("announcements.manage"),
     });
   });
 
-  router.post("/announcements", requirePermission("announcements.manage"), (req, res) => {
+  router.post("/announcements", requirePermission("announcements.manage"), async (req, res) => {
     const parsed = announcementSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid announcement" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid announcement." });
       return;
     }
 
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO announcements (title, body, category, author_id, is_pinned, is_demo)
-         VALUES (?, ?, ?, ?, ?, 0)`
-      )
-      .run(d.title.trim(), d.body.trim(), d.category, req.user!.id, d.isPinned ? 1 : 0);
+    const ref = await db.collection(COLLECTIONS.announcements).add({
+      title: d.title.trim(),
+      body: d.body.trim(),
+      category: d.category,
+      authorId: req.user!.uid,
+      isPinned: d.isPinned,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
 
-    const annId = Number(insert.lastInsertRowid);
-    // Notify active employees
-    const activeUsers = db
-      .prepare(`SELECT id FROM users WHERE is_active = 1 AND id != ?`)
-      .all(req.user!.id) as Array<{ id: number }>;
-    const insNotif = db.prepare(
-      `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-       VALUES (?, 'announcement', ?, ?, '/announcements', 0, 0)`
+    const activeUsersSnap = await db
+      .collection(COLLECTIONS.users)
+      .where("accountStatus", "==", "approved")
+      .get();
+
+    await Promise.all(
+      activeUsersSnap.docs
+        .filter((u) => u.id !== req.user!.uid)
+        .map((u) =>
+          createNotification(db, {
+            userId: u.id,
+            type: "announcement",
+            title: `Announcement: ${d.title.trim()}`,
+            body: d.body.trim().slice(0, 140),
+            link: "/announcements",
+            ...(d.isPinned
+              ? {
+                  emailEventType: "announcement" as const,
+                  emailIdempotencyKey: `ann:${ref.id}:${u.id}`,
+                }
+              : {}),
+          })
+        )
     );
-    for (const u of activeUsers) {
-      insNotif.run(u.id, `Announcement: ${d.title.trim()}`, d.body.trim().slice(0, 140));
-    }
 
-    logAudit(db, req.user!.id, "announcement.created", "announcement", annId, { title: d.title });
-    res.status(201).json({ id: annId });
+    await logAudit(db, req.user!.uid, "announcement.created", "announcement", ref.id, {
+      title: d.title,
+    });
+    res.status(201).json({ id: ref.id });
   });
 
-  router.patch("/announcements/:id/pin", requirePermission("announcements.manage"), (req, res) => {
-    const id = Number(req.params.id);
-    const row = db.prepare(`SELECT is_pinned FROM announcements WHERE id = ?`).get(id) as
-      | { is_pinned: number }
-      | undefined;
-    if (!row) {
-      res.status(404).json({ error: "Announcement not found" });
+  router.patch("/announcements/:id/pin", requirePermission("announcements.manage"), async (req, res) => {
+    const id = String(req.params.id);
+    const ref = db.collection(COLLECTIONS.announcements).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Announcement not found." });
       return;
     }
-    const nextPinned = row.is_pinned === 1 ? 0 : 1;
-    db.prepare(`UPDATE announcements SET is_pinned = ? WHERE id = ?`).run(nextPinned, id);
-    res.json({ ok: true, isPinned: nextPinned === 1 });
+    const nextPinned = !Boolean(snap.data()?.isPinned);
+    await ref.update({ isPinned: nextPinned, updatedAt: serverTimestamp() });
+    res.json({ ok: true, isPinned: nextPinned });
   });
 
-  // Page 14: Team Communication Channels
-  router.get("/channels", requireAuth, (req, res) => {
+  // Channels & Messages
+  router.get("/channels", requireAuth, async (req, res) => {
     const canManageProjects = req.user!.permissions.has("projects.manage");
-    const channels = db
-      .prepare(
-        `SELECT c.*, p.name as project_name,
-                (SELECT COUNT(*) FROM channel_messages cm WHERE cm.channel_id = c.id) as message_count
-         FROM channels c
-         LEFT JOIN projects p ON p.id = c.project_id
-         WHERE c.project_id IS NULL
-            OR ? = 1
-            OR EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = c.project_id AND pm.user_id = ?)
-         ORDER BY c.id ASC`
-      )
-      .all(canManageProjects ? 1 : 0, req.user!.id);
+    const [channelsSnap, myMemSnap, usersSnap, projectsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.channels).orderBy("createdAt", "asc").get(),
+      db.collection(COLLECTIONS.projectMembers).where("userId", "==", req.user!.uid).get(),
+      db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.projects).get(),
+    ]);
 
-    const staff = db
-      .prepare(
-        `SELECT u.id, ep.full_name, ep.designation
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         WHERE u.is_active = 1
-         ORDER BY ep.full_name ASC`
-      )
-      .all();
+    const myProjectIds = new Set(myMemSnap.docs.map((d) => String(d.data()?.projectId || "")));
+    const projectNames = new Map(projectsSnap.docs.map((d) => [d.id, String(d.data()?.name || "")]));
 
-    res.json({
-      channels,
-      staff,
-      canCreateChannel: req.user!.permissions.has("projects.manage"),
+    const visibleDocs = channelsSnap.docs.filter((d) => {
+      const pid = d.data()?.projectId;
+      return !pid || canManageProjects || myProjectIds.has(String(pid));
     });
+
+    const channels = await Promise.all(
+      visibleDocs.map(async (d) => {
+        const c = d.data() || {};
+        const countSnap = await db
+          .collection(COLLECTIONS.channelMessages)
+          .where("channelId", "==", d.id)
+          .count()
+          .get();
+        const pid = c.projectId ? String(c.projectId) : null;
+        return {
+          id: d.id,
+          slug: String(c.slug || d.id),
+          name: String(c.name || ""),
+          description: String(c.description || ""),
+          project_id: pid,
+          project_name: pid ? projectNames.get(pid) || null : null,
+          message_count: countSnap.data().count,
+        };
+      })
+    );
+
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      usersSnap.docs.map((d) => d.id)
+    );
+    const staff = usersSnap.docs
+      .map((d) => {
+        const p = profiles.get(d.id) || {};
+        return {
+          id: d.id,
+          full_name: String(p.fullName || d.data()?.displayName || ""),
+          designation: String(p.designation || ""),
+        };
+      })
+      .sort((a, b) => a.full_name.localeCompare(b.full_name));
+
+    res.json({ channels, staff, canCreateChannel: canManageProjects });
   });
 
-  router.post("/channels", requireAuth, (req, res) => {
+  router.post("/channels", requireAuth, async (req, res) => {
     if (!req.user!.permissions.has("projects.manage")) {
       res.status(403).json({ error: "Only Admins or Managers can create channels." });
       return;
     }
     const parsed = channelSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid channel details" });
+      res.status(400).json({ error: "Invalid channel details." });
       return;
     }
+
     const rawName = parsed.data.name.trim().replace(/^#/, "");
     const slug = rawName.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+    if (!slug) {
+      res.status(400).json({ error: "Invalid channel name." });
+      return;
+    }
     const displayName = `#${rawName}`;
 
-    const existing = db.prepare(`SELECT id FROM channels WHERE slug = ?`).get(slug);
-    if (existing) {
+    const existing = await db.collection(COLLECTIONS.channels).where("slug", "==", slug).limit(1).get();
+    if (!existing.empty) {
       res.status(409).json({ error: "Channel already exists." });
       return;
     }
 
-    const insert = db
-      .prepare(`INSERT INTO channels (slug, name, description, is_demo) VALUES (?, ?, ?, 0)`)
-      .run(slug, displayName, parsed.data.description);
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    const ref = await db.collection(COLLECTIONS.channels).add({
+      slug,
+      name: displayName,
+      description: parsed.data.description,
+      projectId: parsed.data.projectId ?? null,
+      createdAt: serverTimestamp(),
+    });
+    res.status(201).json({ id: ref.id });
   });
 
-  router.get("/channels/:id/messages", requireAuth, (req, res) => {
-    const channelId = Number(req.params.id);
-    const ch = db.prepare(`SELECT id, project_id FROM channels WHERE id = ?`).get(channelId) as
-      | { id: number; project_id: number | null }
-      | undefined;
-    if (!ch) {
-      res.status(404).json({ error: "Channel not found" });
+  router.get("/channels/:id/messages", requireAuth, async (req, res) => {
+    const channelId = String(req.params.id);
+    const chSnap = await db.collection(COLLECTIONS.channels).doc(channelId).get();
+    if (!chSnap.exists) {
+      res.status(404).json({ error: "Channel not found." });
       return;
     }
-    if (ch.project_id !== null && !req.user!.permissions.has("projects.manage")) {
-      const isMember = db
-        .prepare(`SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?`)
-        .get(ch.project_id, req.user!.id);
-      if (!isMember) {
+    const pid = chSnap.data()?.projectId;
+    if (pid && !req.user!.permissions.has("projects.manage")) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, String(pid));
+      if (!allowed) {
         res.status(403).json({ error: "You do not have access to this project channel." });
         return;
       }
     }
-    const messages = db
-      .prepare(
-        `SELECT cm.*, ep.full_name as author_name, ep.designation as author_designation
-         FROM channel_messages cm
-         JOIN employee_profiles ep ON ep.user_id = cm.user_id
-         WHERE cm.channel_id = ?
-         ORDER BY cm.created_at ASC, cm.id ASC`
-      )
-      .all(channelId);
-    res.json({ messages });
+
+    const msgsSnap = await db
+      .collection(COLLECTIONS.channelMessages)
+      .where("channelId", "==", channelId)
+      .get();
+
+    const sortedMsgs = [...msgsSnap.docs]
+      .sort((a, b) => toIsoString(a.data()?.createdAt).localeCompare(toIsoString(b.data()?.createdAt)))
+      .slice(-100);
+
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      sortedMsgs.map((d) => String(d.data()?.userId || "")).filter(Boolean)
+    );
+
+    res.json({
+      messages: sortedMsgs.map((d) => {
+        const m = d.data() || {};
+        const mp = profiles.get(String(m.userId || "")) || {};
+        return {
+          id: d.id,
+          channel_id: channelId,
+          user_id: String(m.userId || ""),
+          body: String(m.body || ""),
+          attachment_label: String(m.attachmentLabel || ""),
+          attachment_url: String(m.attachmentUrl || ""),
+          created_at: toIsoString(m.createdAt),
+          author_name: String(mp.fullName || ""),
+          author_designation: String(mp.designation || ""),
+        };
+      }),
+    });
   });
 
-  router.post("/channels/:id/messages", requireAuth, (req, res) => {
-    const channelId = Number(req.params.id);
+  router.post("/channels/:id/messages", requireAuth, async (req, res) => {
+    const channelId = String(req.params.id);
     const parsed = messageSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Message cannot be empty" });
+      res.status(400).json({ error: "Message cannot be empty." });
       return;
     }
-    const ch = db.prepare(`SELECT id, name, project_id FROM channels WHERE id = ?`).get(channelId) as
-      | { id: number; name: string; project_id: number | null }
-      | undefined;
-    if (!ch) {
-      res.status(404).json({ error: "Channel not found" });
+
+    const chSnap = await db.collection(COLLECTIONS.channels).doc(channelId).get();
+    if (!chSnap.exists) {
+      res.status(404).json({ error: "Channel not found." });
       return;
     }
-    if (ch.project_id !== null && !req.user!.permissions.has("projects.manage")) {
-      const isMember = db
-        .prepare(`SELECT 1 FROM project_members WHERE project_id = ? AND user_id = ?`)
-        .get(ch.project_id, req.user!.id);
-      if (!isMember) {
+    const ch = chSnap.data() || {};
+    if (ch.projectId && !req.user!.permissions.has("projects.manage")) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, String(ch.projectId));
+      if (!allowed) {
         res.status(403).json({ error: "You do not have access to this project channel." });
         return;
       }
     }
 
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO channel_messages (channel_id, user_id, body, attachment_label, attachment_url, is_demo)
-         VALUES (?, ?, ?, ?, ?, 0)`
-      )
-      .run(channelId, req.user!.id, d.body.trim(), d.attachmentLabel, d.attachmentUrl);
+    const msgRef = await db.collection(COLLECTIONS.channelMessages).add({
+      channelId,
+      projectId: ch.projectId ?? null,
+      userId: req.user!.uid,
+      body: d.body.trim(),
+      attachmentLabel: d.attachmentLabel,
+      attachmentUrl: d.attachmentUrl,
+      createdAt: serverTimestamp(),
+    });
 
-    // Detect @FirstName mentions and send notifications
+    // @FirstName mentions
     const mentionMatches = d.body.match(/@([A-Za-z]+)/g) || [];
     if (mentionMatches.length > 0) {
-      const users = db
-        .prepare(
-          `SELECT u.id, ep.full_name FROM users u JOIN employee_profiles ep ON ep.user_id = u.id WHERE u.is_active = 1`
-        )
-        .all() as Array<{ id: number; full_name: string }>;
+      const usersSnap = await db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get();
+      const profiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        usersSnap.docs.map((u) => u.id)
+      );
+      const notified = new Set<string>();
       for (const m of mentionMatches) {
         const token = m.slice(1).toLowerCase();
-        const target = users.find((u) => u.full_name.toLowerCase().startsWith(token));
-        if (target && target.id !== req.user!.id) {
-          db.prepare(
-            `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-             VALUES (?, 'mention', ?, ?, '/communication', 0, 0)`
-          ).run(
-            target.id,
-            `Mentioned in ${ch.name}`,
-            `${req.user!.profile.fullName}: ${d.body.trim().slice(0, 120)}`
-          );
+        for (const [uid, p] of profiles.entries()) {
+          if (uid === req.user!.uid || notified.has(uid)) continue;
+          if (String(p.fullName || "").toLowerCase().startsWith(token)) {
+            notified.add(uid);
+            await createNotification(db, {
+              userId: uid,
+              type: "mention",
+              title: `Mentioned in ${String(ch.name || "channel")}`,
+              body: `${req.user!.profile.fullName}: ${d.body.trim().slice(0, 120)}`,
+              link: "/communication",
+            });
+            break;
+          }
         }
       }
     }
 
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    res.status(201).json({ id: msgRef.id });
   });
 
-  // Page 15: File Management (Cloud links & version history)
-  router.get("/files", requireAuth, (req, res) => {
+  // File Management (Firebase Storage + Cloud URLs + version history)
+  router.get("/files", requireAuth, async (req, res) => {
     const canSeeRestricted = req.user!.permissions.has("employees.manage");
     const canManageProjects = req.user!.permissions.has("projects.manage");
     const folder = typeof req.query.folder === "string" ? req.query.folder : "";
     const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
 
-    const myProjectIds = new Set(
-      (
-        db
-          .prepare(
-            `SELECT project_id FROM project_members WHERE user_id = ?
-             UNION SELECT id as project_id FROM projects WHERE manager_id = ?`
-          )
-          .all(req.user!.id, req.user!.id) as Array<{ project_id: number }>
-      ).map((r) => r.project_id)
-    );
+    const [filesSnap, myMemSnap, managedProjSnap, allProjectsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.managedFiles).orderBy("createdAt", "desc").get(),
+      db.collection(COLLECTIONS.projectMembers).where("userId", "==", req.user!.uid).get(),
+      db.collection(COLLECTIONS.projects).where("managerId", "==", req.user!.uid).get(),
+      db.collection(COLLECTIONS.projects).get(),
+    ]);
 
-    const rows = db
-      .prepare(
-        `SELECT mf.*, p.name as project_name, ep.full_name as uploaded_by_name
-         FROM managed_files mf
-         LEFT JOIN projects p ON p.id = mf.project_id
-         LEFT JOIN employee_profiles ep ON ep.user_id = mf.uploaded_by
-         WHERE (mf.access_level = 'all' OR ? = 1)
-         ORDER BY mf.created_at DESC, mf.id DESC`
-      )
-      .all(canSeeRestricted ? 1 : 0) as Array<
-      {
-        id: number;
-        folder: string;
-        name: string;
-        file_type: string;
-        storage_url: string;
-        project_id: number | null;
-        project_name: string | null;
-        access_level: string;
-        size_label: string;
-        uploaded_by_name: string | null;
-        created_at: string;
-      }
-    >;
+    const myProjectIds = new Set([
+      ...myMemSnap.docs.map((d) => String(d.data()?.projectId || "")),
+      ...managedProjSnap.docs.map((d) => d.id),
+    ]);
+    const projectNames = new Map(allProjectsSnap.docs.map((d) => [d.id, String(d.data()?.name || "")]));
 
-    const filtered = rows.filter((f) => {
-      if (!canManageProjects && !canSeeRestricted && f.project_id !== null && !myProjectIds.has(f.project_id)) {
+    const filteredDocs = filesSnap.docs.filter((doc) => {
+      const f = doc.data() || {};
+      if (f.accessLevel === "manager_only" && !canSeeRestricted) return false;
+      if (!canManageProjects && !canSeeRestricted && f.projectId && !myProjectIds.has(String(f.projectId))) {
         return false;
       }
       if (folder && folder !== "all" && f.folder !== folder) return false;
-      if (q && !`${f.name} ${f.folder} ${f.project_name || ""}`.toLowerCase().includes(q)) {
-        return false;
+      if (q) {
+        const pName = f.projectId ? projectNames.get(String(f.projectId)) || "" : "";
+        if (!`${f.name || ""} ${f.folder || ""} ${pName}`.toLowerCase().includes(q)) return false;
       }
       return true;
     });
 
-    const files = filtered.map((f) => ({
-      ...f,
-      versions: db
-        .prepare(
-          `SELECT fv.*, ep.full_name as uploaded_by_name
-           FROM file_versions fv
-           LEFT JOIN employee_profiles ep ON ep.user_id = fv.uploaded_by
-           WHERE fv.file_id = ?
-           ORDER BY fv.id DESC`
-        )
-        .all(f.id),
-    }));
+    const uploaderIds = filteredDocs.map((d) => String(d.data()?.uploadedBy || "")).filter(Boolean);
+    const profiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, uploaderIds);
 
-    const projects = canManageProjects
-      ? db.prepare(`SELECT id, name FROM projects ORDER BY name ASC`).all()
-      : db
-          .prepare(
-            `SELECT DISTINCT p.id, p.name
-             FROM projects p
-             LEFT JOIN project_members pm ON pm.project_id = p.id
-             WHERE pm.user_id = ? OR p.manager_id = ?
-             ORDER BY p.name ASC`
-          )
-          .all(req.user!.id, req.user!.id);
+    const files = await Promise.all(
+      filteredDocs.map(async (d) => {
+        const f = d.data() || {};
+        const versionsSnap = await db
+          .collection(COLLECTIONS.fileVersions)
+          .where("fileId", "==", d.id)
+          .get();
+        const vUploaderIds = versionsSnap.docs
+          .map((vd) => String(vd.data()?.uploadedBy || ""))
+          .filter(Boolean);
+        const vProfiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, vUploaderIds);
+        const pid = f.projectId ? String(f.projectId) : null;
+        return {
+          id: d.id,
+          folder: String(f.folder || ""),
+          name: String(f.name || ""),
+          file_type: String(f.fileType || "link"),
+          storage_url: String(f.storageUrl || ""),
+          project_id: pid,
+          project_name: pid ? projectNames.get(pid) || null : null,
+          access_level: String(f.accessLevel || "all"),
+          size_label: String(f.sizeLabel || ""),
+          uploaded_by_name: f.uploadedBy ? String(profiles.get(String(f.uploadedBy))?.fullName || "") : null,
+          created_at: toIsoString(f.createdAt),
+          is_storage_file: Boolean(f.uploadId),
+          versions: versionsSnap.docs.map((vd) => {
+            const v = vd.data() || {};
+            return {
+              id: vd.id,
+              version_label: String(v.versionLabel || "v1.0"),
+              storage_url: String(v.storageUrl || ""),
+              notes: String(v.notes || ""),
+              uploaded_by_name: v.uploadedBy ? String(vProfiles.get(String(v.uploadedBy))?.fullName || "") : null,
+              created_at: toIsoString(v.createdAt),
+            };
+          }),
+        };
+      })
+    );
+
+    const projects = allProjectsSnap.docs
+      .filter((d) => canManageProjects || myProjectIds.has(d.id))
+      .map((d) => ({ id: d.id, name: String(d.data()?.name || "") }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
     res.json({ files, projects, canManageRestricted: canSeeRestricted });
   });
 
-  router.post("/files", requireAuth, (req, res) => {
+  router.post("/files", requireAuth, async (req, res) => {
     const parsed = createFileSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid file metadata" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid file metadata." });
       return;
     }
 
@@ -388,50 +520,50 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
       return;
     }
     if (d.projectId && !req.user!.permissions.has("projects.manage")) {
-      const hasAccess = db
-        .prepare(
-          `SELECT 1 FROM projects p
-           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.id = ? AND (p.manager_id = ? OR pm.user_id IS NOT NULL)`
-        )
-        .get(req.user!.id, d.projectId, req.user!.id);
-      if (!hasAccess) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, d.projectId);
+      if (!allowed) {
         res.status(403).json({ error: "You can only link files to projects you are assigned to." });
         return;
       }
     }
 
-    const insert = db
-      .prepare(
-        `INSERT INTO managed_files (folder, name, file_type, storage_url, project_id, access_level, uploaded_by, size_label, is_demo)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        d.folder,
-        d.name.trim(),
-        d.fileType,
-        d.storageUrl.trim(),
-        d.projectId ?? null,
-        d.accessLevel,
-        req.user!.id,
-        d.sizeLabel
-      );
+    const fileRef = db.collection(COLLECTIONS.managedFiles).doc();
+    const versionRef = db.collection(COLLECTIONS.fileVersions).doc();
+    const batch = db.batch();
+    batch.set(fileRef, {
+      folder: d.folder,
+      name: d.name.trim(),
+      fileType: d.fileType,
+      storageUrl: d.storageUrl.trim(),
+      projectId: d.projectId ?? null,
+      accessLevel: d.accessLevel,
+      uploadedBy: req.user!.uid,
+      sizeLabel: d.sizeLabel,
+      uploadId: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(versionRef, {
+      fileId: fileRef.id,
+      versionLabel: "v1.0",
+      storageUrl: d.storageUrl.trim(),
+      notes: d.notes || "Initial cloud link registered",
+      uploadedBy: req.user!.uid,
+      createdAt: serverTimestamp(),
+    });
+    await batch.commit();
 
-    const fileId = Number(insert.lastInsertRowid);
-    db.prepare(
-      `INSERT INTO file_versions (file_id, version_label, storage_url, notes, uploaded_by)
-       VALUES (?, 'v1.0', ?, ?, ?)`
-    ).run(fileId, d.storageUrl.trim(), d.notes || "Initial cloud link registered", req.user!.id);
-
-    logAudit(db, req.user!.id, "file.registered", "file", fileId, { name: d.name, folder: d.folder });
-    res.status(201).json({ id: fileId });
+    await logAudit(db, req.user!.uid, "file.registered", "file", fileRef.id, {
+      name: d.name,
+      folder: d.folder,
+    });
+    res.status(201).json({ id: fileRef.id });
   });
 
-  // Upload real binary file to local protected storage (<= 20 MB)
-  router.post("/files/upload", requireAuth, (req, res) => {
+  router.post("/files/upload", requireAuth, async (req, res) => {
     const parsed = uploadFileSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid file upload" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid file upload." });
       return;
     }
 
@@ -441,214 +573,238 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
       return;
     }
     if (d.projectId && !req.user!.permissions.has("projects.manage")) {
-      const hasAccess = db
-        .prepare(
-          `SELECT 1 FROM projects p
-           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.id = ? AND (p.manager_id = ? OR pm.user_id IS NOT NULL)`
-        )
-        .get(req.user!.id, d.projectId, req.user!.id);
-      if (!hasAccess) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, d.projectId);
+      if (!allowed) {
         res.status(403).json({ error: "You can only upload files to projects you are assigned to." });
         return;
       }
     }
+    if (!isAllowedMimeType(d.mimeType)) {
+      res.status(400).json({ error: "File type is not permitted for upload." });
+      return;
+    }
 
-    const cleanBase64 = d.base64Data.includes(",") ? d.base64Data.split(",")[1] : d.base64Data;
+    const cleanBase64 = d.base64Data.includes(",") ? d.base64Data.split(",")[1]! : d.base64Data;
     const buffer = Buffer.from(cleanBase64, "base64");
-    const maxBytes = 20 * 1024 * 1024;
-    if (buffer.length === 0 || buffer.length > maxBytes) {
+    if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
       res.status(400).json({ error: "File size must be between 1 byte and 20 MB." });
       return;
     }
 
-    const uploadsDir = path.resolve(process.cwd(), "data", "uploads");
-    fs.mkdirSync(uploadsDir, { recursive: true });
+    const fileRef = db.collection(COLLECTIONS.managedFiles).doc();
+    const versionRef = db.collection(COLLECTIONS.fileVersions).doc();
+    const uploadId = crypto.randomUUID();
+    const storagePath = buildManagedFileStoragePath(fileRef.id, versionRef.id, d.name);
 
-    const safeExt = path.extname(d.name).replace(/[^a-zA-Z0-9.]/g, "").slice(0, 12);
-    const storedName = `${crypto.randomUUID()}${safeExt}`;
-    fs.writeFileSync(path.join(uploadsDir, storedName), buffer);
+    await uploadBufferToStorage(storage, storageBucket, storagePath, buffer, d.mimeType, {
+      fileId: fileRef.id,
+      versionId: versionRef.id,
+      uploadedBy: req.user!.uid,
+    });
 
-    const sizeLabel =
-      buffer.length >= 1024 * 1024
-        ? `${(buffer.length / (1024 * 1024)).toFixed(1)} MB`
-        : `${Math.max(1, Math.round(buffer.length / 1024))} KB`;
+    const sizeLabel = formatByteSize(buffer.length);
+    const downloadUrl = `/api/files/${fileRef.id}/download`;
 
-    const insert = db
-      .prepare(
-        `INSERT INTO managed_files (folder, name, file_type, storage_url, project_id, access_level, uploaded_by, size_label, is_demo)
-         VALUES (?, ?, ?, '', ?, ?, ?, ?, 0)`
-      )
-      .run(
-        d.folder,
-        d.name.trim(),
-        d.fileType,
-        d.projectId ?? null,
-        d.accessLevel,
-        req.user!.id,
-        sizeLabel
-      );
+    try {
+      const batch = db.batch();
+      batch.set(fileRef, {
+        folder: d.folder,
+        name: d.name.trim(),
+        fileType: d.fileType,
+        storageUrl: downloadUrl,
+        projectId: d.projectId ?? null,
+        accessLevel: d.accessLevel,
+        uploadedBy: req.user!.uid,
+        sizeLabel,
+        uploadId,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(db.collection(COLLECTIONS.uploads).doc(uploadId), {
+        fileId: fileRef.id,
+        versionId: versionRef.id,
+        storagePath,
+        contentType: d.mimeType,
+        fileName: d.name.trim(),
+        size: buffer.length,
+        uploadedBy: req.user!.uid,
+        uploadedAt: serverTimestamp(),
+      });
+      batch.set(versionRef, {
+        fileId: fileRef.id,
+        versionLabel: "v1.0",
+        storageUrl: downloadUrl,
+        uploadId,
+        notes: d.notes || "Uploaded to Firebase Storage",
+        uploadedBy: req.user!.uid,
+        createdAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } catch (err) {
+      await deleteObjectQuietly(storage, storageBucket, storagePath);
+      throw err;
+    }
 
-    const fileId = Number(insert.lastInsertRowid);
-    const downloadUrl = `/api/files/${fileId}/download`;
-
-    db.prepare(`UPDATE managed_files SET storage_url = ? WHERE id = ?`).run(downloadUrl, fileId);
-    db.prepare(
-      `INSERT INTO local_uploads (file_id, stored_name, mime_type, original_name, byte_size)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(fileId, storedName, d.mimeType, d.name.trim(), buffer.length);
-
-    db.prepare(
-      `INSERT INTO file_versions (file_id, version_label, storage_url, notes, uploaded_by)
-       VALUES (?, 'v1.0', ?, ?, ?)`
-    ).run(fileId, downloadUrl, d.notes || "Uploaded via portal", req.user!.id);
-
-    logAudit(db, req.user!.id, "file.uploaded", "file", fileId, {
+    await logAudit(db, req.user!.uid, "file.uploaded", "file", fileRef.id, {
       name: d.name,
       folder: d.folder,
       bytes: buffer.length,
     });
-
-    res.status(201).json({ id: fileId, storageUrl: downloadUrl, sizeLabel });
+    res.status(201).json({ id: fileRef.id, storageUrl: downloadUrl, sizeLabel });
   });
 
-  // Protected download / inline preview for uploaded files
-  router.get("/files/:id/download", requireAuth, (req, res) => {
-    const fileId = Number(req.params.id);
-    const row = db
-      .prepare(
-        `SELECT mf.access_level, mf.project_id, lu.stored_name, lu.mime_type, lu.original_name
-         FROM managed_files mf
-         JOIN local_uploads lu ON lu.file_id = mf.id
-         WHERE mf.id = ?`
-      )
-      .get(fileId) as
-      | {
-          access_level: string;
-          project_id: number | null;
-          stored_name: string;
-          mime_type: string;
-          original_name: string;
-        }
-      | undefined;
-
-    if (!row) {
-      res.status(404).json({ error: "Uploaded file not found" });
+  router.get("/files/:id/download", requireAuth, async (req, res) => {
+    const fileId = String(req.params.id);
+    const fileSnap = await db.collection(COLLECTIONS.managedFiles).doc(fileId).get();
+    if (!fileSnap.exists) {
+      res.status(404).json({ error: "Uploaded file not found." });
       return;
     }
-
-    if (row.access_level === "manager_only" && !req.user!.permissions.has("employees.manage")) {
+    const f = fileSnap.data() || {};
+    if (f.accessLevel === "manager_only" && !req.user!.permissions.has("employees.manage")) {
       res.status(403).json({ error: "You do not have permission to access this file." });
       return;
     }
-
     if (
-      row.project_id !== null &&
+      f.projectId &&
       !req.user!.permissions.has("projects.manage") &&
       !req.user!.permissions.has("employees.manage")
     ) {
-      const hasAccess = db
-        .prepare(
-          `SELECT 1 FROM projects p
-           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.id = ? AND (p.manager_id = ? OR pm.user_id IS NOT NULL)`
-        )
-        .get(req.user!.id, row.project_id, req.user!.id);
-      if (!hasAccess) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, String(f.projectId));
+      if (!allowed) {
         res.status(403).json({ error: "You are not assigned to this project's files." });
         return;
       }
     }
 
-    const uploadsDir = path.resolve(process.cwd(), "data", "uploads");
-    const targetPath = path.resolve(uploadsDir, path.basename(row.stored_name));
-    if (!targetPath.startsWith(uploadsDir) || !fs.existsSync(targetPath)) {
-      res.status(404).json({ error: "File missing from storage" });
+    const uploadId = String(f.uploadId || "");
+    if (!uploadId) {
+      res.status(404).json({ error: "No binary file associated with this record." });
       return;
     }
-
-    const inline = req.query.inline === "1";
-    const safeDownloadName = row.original_name.replace(/["\r\n]/g, "");
-    res.setHeader("Content-Type", row.mime_type || "application/octet-stream");
-    res.setHeader(
-      "Content-Disposition",
-      `${inline ? "inline" : "attachment"}; filename="${safeDownloadName}"`
-    );
-    res.sendFile(targetPath);
+    const uploadSnap = await db.collection(COLLECTIONS.uploads).doc(uploadId).get();
+    if (!uploadSnap.exists) {
+      res.status(404).json({ error: "File metadata missing." });
+      return;
+    }
+    const up = uploadSnap.data() || {};
+    try {
+      const { buffer, contentType } = await downloadBufferFromStorage(
+        storage,
+        storageBucket,
+        String(up.storagePath || "")
+      );
+      const inline = req.query.inline === "1";
+      const safeName = String(up.fileName || f.name || "file").replace(/["\r\n]/g, "");
+      res.setHeader("Content-Type", String(up.contentType || contentType));
+      res.setHeader("Content-Disposition", `${inline ? "inline" : "attachment"}; filename="${safeName}"`);
+      res.send(buffer);
+    } catch {
+      res.status(404).json({ error: "File missing from Firebase Storage." });
+    }
   });
 
-  router.post("/files/:id/version", requireAuth, (req, res) => {
-    const fileId = Number(req.params.id);
+  router.post("/files/:id/version", requireAuth, async (req, res) => {
+    const fileId = String(req.params.id);
     const parsed = fileVersionSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid version details" });
+      res.status(400).json({ error: "Invalid version details." });
       return;
     }
-    const file = db
-      .prepare(`SELECT id, access_level, project_id FROM managed_files WHERE id = ?`)
-      .get(fileId) as { id: number; access_level: string; project_id: number | null } | undefined;
-    if (!file) {
-      res.status(404).json({ error: "File not found" });
+    const fileRef = db.collection(COLLECTIONS.managedFiles).doc(fileId);
+    const fileSnap = await fileRef.get();
+    if (!fileSnap.exists) {
+      res.status(404).json({ error: "File not found." });
       return;
     }
-    if (file.access_level === "manager_only" && !req.user!.permissions.has("employees.manage")) {
+    const f = fileSnap.data() || {};
+    if (f.accessLevel === "manager_only" && !req.user!.permissions.has("employees.manage")) {
       res.status(403).json({ error: "You do not have permission to update this restricted file." });
       return;
     }
     if (
-      file.project_id !== null &&
+      f.projectId &&
       !req.user!.permissions.has("projects.manage") &&
       !req.user!.permissions.has("employees.manage")
     ) {
-      const hasAccess = db
-        .prepare(
-          `SELECT 1 FROM projects p
-           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-           WHERE p.id = ? AND (p.manager_id = ? OR pm.user_id IS NOT NULL)`
-        )
-        .get(req.user!.id, file.project_id, req.user!.id);
-      if (!hasAccess) {
+      const allowed = await userHasProjectAccess(services, req.user!.uid, String(f.projectId));
+      if (!allowed) {
         res.status(403).json({ error: "You are not assigned to this project's files." });
         return;
       }
     }
 
     const d = parsed.data;
-    db.prepare(
-      `INSERT INTO file_versions (file_id, version_label, storage_url, notes, uploaded_by)
-       VALUES (?, ?, ?, ?, ?)`
-    ).run(fileId, d.versionLabel.trim(), d.storageUrl.trim(), d.notes, req.user!.id);
-    db.prepare(`UPDATE managed_files SET storage_url = ? WHERE id = ?`).run(
-      d.storageUrl.trim(),
-      fileId
-    );
+    const batch = db.batch();
+    batch.set(db.collection(COLLECTIONS.fileVersions).doc(), {
+      fileId,
+      versionLabel: d.versionLabel.trim(),
+      storageUrl: d.storageUrl.trim(),
+      notes: d.notes,
+      uploadedBy: req.user!.uid,
+      createdAt: serverTimestamp(),
+    });
+    batch.update(fileRef, {
+      storageUrl: d.storageUrl.trim(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
     res.status(201).json({ ok: true });
   });
 
-  // Page 16: Performance (Transparent metrics; editing speed ≠ editing quality)
-  router.get("/performance", requireAuth, (req, res) => {
-    const userId = req.user!.id;
-    const isManager = req.user!.permissions.has("dashboard.manager");
-    const today = new Date().toISOString().slice(0, 10);
+  router.delete("/files/:id", requireAuth, async (req, res) => {
+    const fileId = String(req.params.id);
+    const fileRef = db.collection(COLLECTIONS.managedFiles).doc(fileId);
+    const fileSnap = await fileRef.get();
+    if (!fileSnap.exists) {
+      res.status(404).json({ error: "File not found." });
+      return;
+    }
+    const f = fileSnap.data() || {};
+    const canDelete =
+      req.user!.permissions.has("employees.manage") ||
+      req.user!.permissions.has("projects.manage") ||
+      f.uploadedBy === req.user!.uid;
+    if (!canDelete) {
+      res.status(403).json({ error: "Permission denied." });
+      return;
+    }
 
-    const myTasks = db
-      .prepare(
-        `SELECT id, title, status, due_date, completed_at, priority
-         FROM tasks WHERE assignee_id = ?`
-      )
-      .all(userId) as Array<{
-      id: number;
-      title: string;
-      status: string;
-      due_date: string | null;
-      completed_at: string | null;
-      priority: string;
-    }>;
+    const [versionsSnap, uploadsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.fileVersions).where("fileId", "==", fileId).get(),
+      db.collection(COLLECTIONS.uploads).where("fileId", "==", fileId).get(),
+    ]);
+
+    for (const u of uploadsSnap.docs) {
+      const sp = String(u.data()?.storagePath || "");
+      if (sp) await deleteObjectQuietly(storage, storageBucket, sp);
+    }
+
+    const batch = db.batch();
+    for (const v of versionsSnap.docs) batch.delete(v.ref);
+    for (const u of uploadsSnap.docs) batch.delete(u.ref);
+    batch.delete(fileRef);
+    await batch.commit();
+
+    await logAudit(db, req.user!.uid, "file.deleted", "file", fileId, { name: String(f.name || "") });
+    res.json({ ok: true });
+  });
+
+  // Performance (pure genuine Firestore metrics; zero artificial/random scores)
+  router.get("/performance", requireAuth, async (req, res) => {
+    const userId = req.user!.uid;
+    const isManager = req.user!.permissions.has("dashboard.manager");
+    const today = getBusinessDate();
+
+    const myTasksSnap = await db.collection(COLLECTIONS.tasks).where("assigneeId", "==", userId).get();
+    const myTasks = myTasksSnap.docs.map((d) => d.data() || {});
 
     const completed = myTasks.filter((t) => t.status === "completed");
-    const onTime = completed.filter(
-      (t) => !t.due_date || !t.completed_at || t.completed_at.slice(0, 10) <= t.due_date
-    );
+    const onTime = completed.filter((t) => {
+      const due = t.dueDate ? String(t.dueDate) : null;
+      const doneIso = toIsoOrNull(t.completedAt);
+      return !due || !doneIso || doneIso.slice(0, 10) <= due;
+    });
     const revisions = myTasks.filter((t) => t.status === "revision_required");
     const pending = myTasks.filter((t) => t.status !== "completed");
 
@@ -660,32 +816,68 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
       { stage: "To Do", count: myTasks.filter((t) => t.status === "todo").length },
     ];
 
-    const teamSummary = isManager
-      ? db
-          .prepare(
-            `SELECT u.id as user_id, ep.full_name, ep.designation,
-                    COALESCE(d.name, 'Unassigned') as department_name,
-                    COUNT(t.id) as total_tasks,
-                    SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks,
-                    SUM(CASE WHEN t.status = 'revision_required' THEN 1 ELSE 0 END) as revision_tasks,
-                    SUM(CASE WHEN t.status != 'completed' THEN 1 ELSE 0 END) as active_tasks,
-                    SUM(CASE WHEN t.status != 'completed' AND t.due_date IS NOT NULL AND t.due_date < ? THEN 1 ELSE 0 END) as overdue_tasks
-             FROM users u
-             JOIN employee_profiles ep ON ep.user_id = u.id
-             LEFT JOIN departments d ON d.id = ep.department_id
-             LEFT JOIN tasks t ON t.assignee_id = u.id
-             WHERE u.is_active = 1
-             GROUP BY u.id
-             ORDER BY completed_tasks DESC, active_tasks DESC`
-          )
-          .all(today)
-      : null;
+    let teamSummary: Array<Record<string, unknown>> | null = null;
+    if (isManager) {
+      const [usersSnap, deptsSnap, allTasksSnap] = await Promise.all([
+        db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+        db.collection(COLLECTIONS.departments).get(),
+        db.collection(COLLECTIONS.tasks).get(),
+      ]);
+      const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+      const profiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        usersSnap.docs.map((d) => d.id)
+      );
+
+      const agg = new Map<
+        string,
+        { total: number; completed: number; revision: number; active: number; overdue: number }
+      >();
+      for (const tDoc of allTasksSnap.docs) {
+        const t = tDoc.data() || {};
+        const aid = t.assigneeId ? String(t.assigneeId) : "";
+        if (!aid) continue;
+        const curr = agg.get(aid) || { total: 0, completed: 0, revision: 0, active: 0, overdue: 0 };
+        curr.total++;
+        if (t.status === "completed") curr.completed++;
+        else {
+          curr.active++;
+          if (t.dueDate && String(t.dueDate) < today) curr.overdue++;
+        }
+        if (t.status === "revision_required") curr.revision++;
+        agg.set(aid, curr);
+      }
+
+      teamSummary = usersSnap.docs
+        .map((uDoc) => {
+          const p = profiles.get(uDoc.id) || {};
+          const a = agg.get(uDoc.id) || { total: 0, completed: 0, revision: 0, active: 0, overdue: 0 };
+          const deptId = p.departmentId ? String(p.departmentId) : "";
+          return {
+            user_id: uDoc.id,
+            full_name: String(p.fullName || uDoc.data()?.displayName || ""),
+            designation: String(p.designation || ""),
+            department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+            total_tasks: a.total,
+            completed_tasks: a.completed,
+            revision_tasks: a.revision,
+            active_tasks: a.active,
+            overdue_tasks: a.overdue,
+          };
+        })
+        .sort(
+          (a, b) =>
+            Number(b.completed_tasks) - Number(a.completed_tasks) ||
+            Number(b.active_tasks) - Number(a.active_tasks)
+        );
+    }
 
     res.json({
       personal: {
         totalTasks: myTasks.length,
         completedCount: completed.length,
-        onTimeRate: completed.length > 0 ? Math.round((onTime.length / completed.length) * 100) : 100,
+        onTimeRate: completed.length > 0 ? Math.round((onTime.length / completed.length) * 100) : null,
         pendingCount: pending.length,
         revisionCount: revisions.length,
         statusBreakdown,
@@ -695,69 +887,134 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
     });
   });
 
-  // Page 17: Reports & Analytics (Manager only)
-  router.get("/reports", requirePermission("dashboard.manager"), (req, res) => {
+  // Reports & Analytics
+  router.get("/reports", requirePermission("dashboard.manager"), async (req, res) => {
+    const today = getBusinessDate();
     const startDate =
       typeof req.query.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
         ? req.query.startDate
-        : new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+        : getBusinessDate(new Date(Date.now() - 30 * 86400000));
     const endDate =
       typeof req.query.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
         ? req.query.endDate
-        : new Date().toISOString().slice(0, 10);
+        : today;
 
-    const attendanceSummary = db
-      .prepare(
-        `SELECT u.id as user_id, ep.employee_code, ep.full_name, COALESCE(d.name, 'Unassigned') as department_name,
-                COUNT(ar.id) as days_logged,
-                SUM(CASE WHEN ar.status = 'present' THEN 1 ELSE 0 END) as present_days,
-                SUM(CASE WHEN ar.status = 'late' THEN 1 ELSE 0 END) as late_days,
-                SUM(CASE WHEN ar.status = 'on_leave' THEN 1 ELSE 0 END) as leave_days,
-                COALESCE(SUM(ar.total_minutes), 0) as total_minutes
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         LEFT JOIN attendance_records ar ON ar.user_id = u.id AND ar.work_date BETWEEN ? AND ?
-         WHERE u.is_active = 1
-         GROUP BY u.id
-         ORDER BY ep.employee_code ASC`
-      )
-      .all(startDate, endDate);
+    const [usersSnap, deptsSnap, attSnap, leavesSnap, tasksSnap, projectsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.departments).get(),
+      db
+        .collection(COLLECTIONS.attendanceRecords)
+        .where("workDate", ">=", startDate)
+        .where("workDate", "<=", endDate)
+        .get(),
+      db.collection(COLLECTIONS.leaveRequests).orderBy("createdAt", "desc").get(),
+      db.collection(COLLECTIONS.tasks).get(),
+      db.collection(COLLECTIONS.projects).get(),
+    ]);
 
-    const leaveSummary = db
-      .prepare(
-        `SELECT lr.id, ep.full_name, lr.leave_type, lr.start_date, lr.end_date, lr.days_count, lr.status
-         FROM leave_requests lr
-         JOIN employee_profiles ep ON ep.user_id = lr.user_id
-         ORDER BY lr.created_at DESC`
-      )
-      .all();
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+    const projectNames = new Map(projectsSnap.docs.map((d) => [d.id, String(d.data()?.name || "")]));
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      usersSnap.docs.map((d) => d.id)
+    );
 
-    const overdueTasks = db
-      .prepare(
-        `SELECT t.id, t.title, t.due_date, t.priority, t.status, ep.full_name as assignee_name, p.name as project_name
-         FROM tasks t
-         LEFT JOIN employee_profiles ep ON ep.user_id = t.assignee_id
-         LEFT JOIN projects p ON p.id = t.project_id
-         WHERE t.status != 'completed' AND t.due_date IS NOT NULL AND t.due_date < ?
-         ORDER BY t.due_date ASC`
-      )
-      .all(new Date().toISOString().slice(0, 10));
+    const attByUid = new Map<string, { days: number; present: number; late: number; leave: number; mins: number }>();
+    for (const d of attSnap.docs) {
+      const a = d.data() || {};
+      const uid = String(a.userId || "");
+      const curr = attByUid.get(uid) || { days: 0, present: 0, late: 0, leave: 0, mins: 0 };
+      curr.days++;
+      if (a.status === "present") curr.present++;
+      else if (a.status === "late") curr.late++;
+      else if (a.status === "on_leave") curr.leave++;
+      curr.mins += Number(a.totalMinutes || 0);
+      attByUid.set(uid, curr);
+    }
 
-    const departmentSummary = db
-      .prepare(
-        `SELECT d.name as department_name,
-                COUNT(DISTINCT u.id) as headcount,
-                COUNT(t.id) as total_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks
-         FROM departments d
-         LEFT JOIN employee_profiles ep ON ep.department_id = d.id
-         LEFT JOIN users u ON u.id = ep.user_id AND u.is_active = 1
-         LEFT JOIN tasks t ON t.assignee_id = u.id
-         GROUP BY d.id
-         ORDER BY headcount DESC`
-      )
-      .all();
+    const attendanceSummary = usersSnap.docs
+      .map((uDoc) => {
+        const p = profiles.get(uDoc.id) || {};
+        const a = attByUid.get(uDoc.id) || { days: 0, present: 0, late: 0, leave: 0, mins: 0 };
+        const deptId = p.departmentId ? String(p.departmentId) : "";
+        return {
+          user_id: uDoc.id,
+          employee_code: String(p.employeeCode || ""),
+          full_name: String(p.fullName || uDoc.data()?.displayName || ""),
+          department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+          days_logged: a.days,
+          present_days: a.present,
+          late_days: a.late,
+          leave_days: a.leave,
+          total_minutes: a.mins,
+        };
+      })
+      .sort((a, b) => a.employee_code.localeCompare(b.employee_code));
+
+    const leaveSummary = leavesSnap.docs.map((d) => {
+      const l = d.data() || {};
+      const p = profiles.get(String(l.userId || "")) || {};
+      return {
+        id: d.id,
+        full_name: String(p.fullName || "Unknown"),
+        leave_type: String(l.leaveType || ""),
+        start_date: String(l.startDate || ""),
+        end_date: String(l.endDate || ""),
+        days_count: Number(l.daysCount || 1),
+        status: String(l.status || "pending"),
+      };
+    });
+
+    const overdueTasks = tasksSnap.docs
+      .filter((d) => {
+        const t = d.data() || {};
+        return t.status !== "completed" && t.dueDate && String(t.dueDate) < today;
+      })
+      .map((d) => {
+        const t = d.data() || {};
+        const aid = t.assigneeId ? String(t.assigneeId) : "";
+        const pid = t.projectId ? String(t.projectId) : "";
+        return {
+          id: d.id,
+          title: String(t.title || ""),
+          due_date: String(t.dueDate || ""),
+          priority: String(t.priority || "medium"),
+          status: String(t.status || "todo"),
+          assignee_name: aid ? String(profiles.get(aid)?.fullName || "") : null,
+          project_name: pid ? projectNames.get(pid) || null : null,
+        };
+      })
+      .sort((a, b) => a.due_date.localeCompare(b.due_date));
+
+    const deptAgg = new Map<string, { name: string; headcount: number; total: number; completed: number }>();
+    for (const d of deptsSnap.docs) {
+      deptAgg.set(d.id, { name: String(d.data()?.name || ""), headcount: 0, total: 0, completed: 0 });
+    }
+    const userDeptMap = new Map<string, string>();
+    for (const uDoc of usersSnap.docs) {
+      const deptId = String(profiles.get(uDoc.id)?.departmentId || "");
+      if (deptId && deptAgg.has(deptId)) {
+        deptAgg.get(deptId)!.headcount++;
+        userDeptMap.set(uDoc.id, deptId);
+      }
+    }
+    for (const tDoc of tasksSnap.docs) {
+      const t = tDoc.data() || {};
+      const deptId = userDeptMap.get(String(t.assigneeId || ""));
+      if (deptId && deptAgg.has(deptId)) {
+        deptAgg.get(deptId)!.total++;
+        if (t.status === "completed") deptAgg.get(deptId)!.completed++;
+      }
+    }
+    const departmentSummary = Array.from(deptAgg.values())
+      .map((d) => ({
+        department_name: d.name,
+        headcount: d.headcount,
+        total_tasks: d.total,
+        completed_tasks: d.completed,
+      }))
+      .sort((a, b) => b.headcount - a.headcount);
 
     res.json({
       range: { startDate, endDate },
@@ -768,41 +1025,44 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
     });
   });
 
-  // CSV Export (Manager only)
-  router.get("/reports/export.csv", requirePermission("dashboard.manager"), (req, res) => {
+  router.get("/reports/export.csv", requirePermission("dashboard.manager"), async (req, res) => {
     const startDate =
       typeof req.query.startDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.startDate)
         ? req.query.startDate
-        : new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
+        : getBusinessDate(new Date(Date.now() - 30 * 86400000));
     const endDate =
       typeof req.query.endDate === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.query.endDate)
         ? req.query.endDate
-        : new Date().toISOString().slice(0, 10);
+        : getBusinessDate();
 
-    const rows = db
-      .prepare(
-        `SELECT ep.employee_code, ep.full_name, COALESCE(d.name, 'Unassigned') as department_name,
-                COUNT(ar.id) as days_logged,
-                SUM(CASE WHEN ar.status = 'present' THEN 1 ELSE 0 END) as present_days,
-                SUM(CASE WHEN ar.status = 'late' THEN 1 ELSE 0 END) as late_days,
-                COALESCE(SUM(ar.total_minutes), 0) as total_minutes
-         FROM users u
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         LEFT JOIN attendance_records ar ON ar.user_id = u.id AND ar.work_date BETWEEN ? AND ?
-         WHERE u.is_active = 1
-         GROUP BY u.id
-         ORDER BY ep.employee_code ASC`
-      )
-      .all(startDate, endDate) as Array<{
-      employee_code: string;
-      full_name: string;
-      department_name: string;
-      days_logged: number;
-      present_days: number;
-      late_days: number;
-      total_minutes: number;
-    }>;
+    const [usersSnap, deptsSnap, attSnap] = await Promise.all([
+      db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.departments).get(),
+      db
+        .collection(COLLECTIONS.attendanceRecords)
+        .where("workDate", ">=", startDate)
+        .where("workDate", "<=", endDate)
+        .get(),
+    ]);
+
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+    const profiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      usersSnap.docs.map((d) => d.id)
+    );
+
+    const attByUid = new Map<string, { days: number; present: number; late: number; mins: number }>();
+    for (const d of attSnap.docs) {
+      const a = d.data() || {};
+      const uid = String(a.userId || "");
+      const curr = attByUid.get(uid) || { days: 0, present: 0, late: 0, mins: 0 };
+      curr.days++;
+      if (a.status === "present") curr.present++;
+      else if (a.status === "late") curr.late++;
+      curr.mins += Number(a.totalMinutes || 0);
+      attByUid.set(uid, curr);
+    }
 
     const escapeCsv = (val: string | number) => `"${String(val).replace(/"/g, '""')}"`;
     const header = [
@@ -814,17 +1074,27 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
       "Late Days",
       "Total Hours",
     ].join(",");
-    const lines = rows.map((r) =>
-      [
-        escapeCsv(r.employee_code),
-        escapeCsv(r.full_name),
-        escapeCsv(r.department_name),
-        r.days_logged,
-        r.present_days,
-        r.late_days,
-        (r.total_minutes / 60).toFixed(2),
-      ].join(",")
-    );
+
+    const lines = usersSnap.docs
+      .map((uDoc) => {
+        const p = profiles.get(uDoc.id) || {};
+        const a = attByUid.get(uDoc.id) || { days: 0, present: 0, late: 0, mins: 0 };
+        const deptId = p.departmentId ? String(p.departmentId) : "";
+        return {
+          code: String(p.employeeCode || ""),
+          line: [
+            escapeCsv(String(p.employeeCode || "")),
+            escapeCsv(String(p.fullName || "")),
+            escapeCsv(deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned"),
+            a.days,
+            a.present,
+            a.late,
+            (a.mins / 60).toFixed(2),
+          ].join(","),
+        };
+      })
+      .sort((a, b) => a.code.localeCompare(b.code))
+      .map((r) => r.line);
 
     res.setHeader("Content-Type", "text/csv; charset=utf-8");
     res.setHeader(
@@ -834,127 +1104,125 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
     res.send([header, ...lines].join("\n"));
   });
 
-  // Page 19: My Profile preferences & personal activity
-  router.get("/profile/extras", requireAuth, (req, res) => {
-    db.prepare(`INSERT OR IGNORE INTO user_preferences (user_id) VALUES (?)`).run(req.user!.id);
-    const prefs = db
-      .prepare(`SELECT * FROM user_preferences WHERE user_id = ?`)
-      .get(req.user!.id) as {
-      email_notifications: number;
-      task_alerts: number;
-      leave_alerts: number;
-      announcement_alerts: number;
-    };
+  // Profile extras & preferences
+  router.get("/profile/extras", requireAuth, async (req, res) => {
+    const prefRef = db.collection(COLLECTIONS.userPreferences).doc(req.user!.uid);
+    const [prefSnap, activitySnap] = await Promise.all([
+      prefRef.get(),
+      db
+        .collection(COLLECTIONS.auditLogs)
+        .where("actorUserId", "==", req.user!.uid)
+        .get(),
+    ]);
 
-    const activity = db
-      .prepare(
-        `SELECT id, action, target_type, target_id, created_at
-         FROM audit_logs
-         WHERE actor_user_id = ?
-         ORDER BY id DESC
-         LIMIT 12`
-      )
-      .all(req.user!.id);
-
+    const p = prefSnap.exists ? prefSnap.data() || {} : {};
     res.json({
       preferences: {
-        email_notifications: prefs.email_notifications === 1,
-        task_alerts: prefs.task_alerts === 1,
-        leave_alerts: prefs.leave_alerts === 1,
-        announcement_alerts: prefs.announcement_alerts === 1,
+        email_notifications: p.email_notifications !== false,
+        task_alerts: p.task_alerts !== false,
+        leave_alerts: p.leave_alerts !== false,
+        announcement_alerts: p.announcement_alerts !== false,
+        theme: p.theme === "dark" ? "dark" : "light",
+        atmosphere:
+          p.atmosphere === "mist" || p.atmosphere === "aurora" ? p.atmosphere : "tahoe",
       },
-      activity,
+      activity: activitySnap.docs.map((d) => {
+        const al = d.data() || {};
+        return {
+          id: d.id,
+          action: String(al.action || ""),
+          target_type: String(al.targetType || ""),
+          target_id: String(al.targetId || ""),
+          created_at: toIsoString(al.createdAt),
+        };
+      }),
     });
   });
 
-  router.put("/profile/preferences", requireAuth, (req, res) => {
+  router.put("/profile/preferences", requireAuth, async (req, res) => {
     const parsed = prefsSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid preferences" });
+      res.status(400).json({ error: "Invalid preferences." });
       return;
     }
-    const p = parsed.data;
-    db.prepare(
-      `INSERT INTO user_preferences (user_id, email_notifications, task_alerts, leave_alerts, announcement_alerts)
-       VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(user_id) DO UPDATE SET
-         email_notifications = excluded.email_notifications,
-         task_alerts = excluded.task_alerts,
-         leave_alerts = excluded.leave_alerts,
-         announcement_alerts = excluded.announcement_alerts`
-    ).run(
-      req.user!.id,
-      p.email_notifications ? 1 : 0,
-      p.task_alerts ? 1 : 0,
-      p.leave_alerts ? 1 : 0,
-      p.announcement_alerts ? 1 : 0
-    );
+    await db
+      .collection(COLLECTIONS.userPreferences)
+      .doc(req.user!.uid)
+      .set(
+        {
+          userId: req.user!.uid,
+          ...parsed.data,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
     res.json({ ok: true });
   });
 
-  // Page 20: Admin Settings updates
-  router.patch("/settings/company", requirePermission("settings.manage"), (req, res) => {
+  // Settings updates
+  router.patch("/settings/company", requirePermission("settings.manage"), async (req, res) => {
     const parsed = companySettingsSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid company settings" });
+      res.status(400).json({ error: "Invalid company settings." });
       return;
     }
-    const upsert = db.prepare(
-      `INSERT INTO company_settings (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`
-    );
-    for (const [k, v] of Object.entries(parsed.data)) {
-      if (v !== undefined) upsert.run(k, String(v));
-    }
-    logAudit(db, req.user!.id, "settings.company_updated", "settings", "company", parsed.data);
+    const d = parsed.data;
+    const updates: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (d.company_name !== undefined) updates.companyName = d.company_name;
+    if (d.tagline !== undefined) updates.tagline = d.tagline;
+    if (d.timezone !== undefined) updates.timezone = d.timezone;
+    if (d.work_start_hour !== undefined) updates.workStartHour = d.work_start_hour;
+    if (d.work_start_minute !== undefined) updates.workStartMinute = d.work_start_minute;
+    if (d.late_grace_minutes !== undefined) updates.lateGraceMinutes = d.late_grace_minutes;
+
+    await db.collection(COLLECTIONS.companySettings).doc("general").set(updates, { merge: true });
+    await logAudit(db, req.user!.uid, "settings.company_updated", "settings", "company", d);
     res.json({ ok: true });
   });
 
-  router.post("/settings/departments", requirePermission("settings.manage"), (req, res) => {
+  router.post("/settings/departments", requirePermission("settings.manage"), async (req, res) => {
     const parsed = departmentSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid department" });
+      res.status(400).json({ error: "Invalid department." });
       return;
     }
-    const existing = db
-      .prepare(`SELECT id FROM departments WHERE LOWER(name) = LOWER(?)`)
-      .get(parsed.data.name.trim());
-    if (existing) {
-      res.status(409).json({ error: "Department already exists" });
+    const name = parsed.data.name.trim();
+    const allSnap = await db.collection(COLLECTIONS.departments).get();
+    if (allSnap.docs.some((d) => String(d.data()?.name || "").toLowerCase() === name.toLowerCase())) {
+      res.status(409).json({ error: "Department already exists." });
       return;
     }
-    const insert = db
-      .prepare(`INSERT INTO departments (name, description) VALUES (?, ?)`)
-      .run(parsed.data.name.trim(), parsed.data.description);
-    logAudit(db, req.user!.id, "department.created", "department", Number(insert.lastInsertRowid), {
-      name: parsed.data.name,
+    const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || crypto.randomUUID().slice(0, 8);
+    const ref = db.collection(COLLECTIONS.departments).doc(slug);
+    await ref.set({
+      name,
+      description: parsed.data.description,
+      createdAt: serverTimestamp(),
     });
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    await logAudit(db, req.user!.uid, "department.created", "department", ref.id, { name });
+    res.status(201).json({ id: ref.id });
   });
 
-  // Toggle role permission (Admin only, prevents locking out admin role's core access)
-  router.put("/settings/role-permissions", requirePermission("settings.manage"), (req, res) => {
+  router.put("/settings/role-permissions", requirePermission("settings.manage"), async (req, res) => {
     const parsed = toggleRolePermSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: "Invalid permission toggle payload" });
+      res.status(400).json({ error: "Invalid permission toggle payload." });
       return;
     }
 
     const { roleId, permissionKey, enabled } = parsed.data;
-    const role = db.prepare(`SELECT id, slug FROM roles WHERE id = ?`).get(roleId) as
-      | { id: number; slug: string }
-      | undefined;
-    const perm = db.prepare(`SELECT id FROM permissions WHERE key = ?`).get(permissionKey) as
-      | { id: number }
-      | undefined;
-
-    if (!role || !perm) {
-      res.status(404).json({ error: "Role or permission not found" });
+    const [roleSnap, permSnap] = await Promise.all([
+      db.collection(COLLECTIONS.roles).doc(roleId).get(),
+      db.collection(COLLECTIONS.permissions).doc(permissionKey).get(),
+    ]);
+    if (!roleSnap.exists || !permSnap.exists) {
+      res.status(404).json({ error: "Role or permission not found." });
       return;
     }
 
+    const roleSlug = String(roleSnap.data()?.slug || roleId);
     if (
-      role.slug === "admin" &&
+      roleSlug === "admin" &&
       !enabled &&
       ["settings.manage", "employees.manage", "dashboard.manager"].includes(permissionKey)
     ) {
@@ -962,20 +1230,20 @@ export function createWorkspaceRouter(db: DatabaseSync): Router {
       return;
     }
 
+    const rpRef = db.collection(COLLECTIONS.rolePermissions).doc(rolePermDocId(roleSlug, permissionKey));
     if (enabled) {
-      db.prepare(`INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)`).run(
-        role.id,
-        perm.id
-      );
+      await rpRef.set({
+        roleSlug,
+        permissionKey,
+        createdAt: serverTimestamp(),
+      });
     } else {
-      db.prepare(`DELETE FROM role_permissions WHERE role_id = ? AND permission_id = ?`).run(
-        role.id,
-        perm.id
-      );
+      await rpRef.delete();
     }
 
-    logAudit(db, req.user!.id, "settings.role_permission_updated", "role", role.id, {
-      roleSlug: role.slug,
+    invalidateRolePermissionsCache(roleSlug);
+    await logAudit(db, req.user!.uid, "settings.role_permission_updated", "role", roleSlug, {
+      roleSlug,
       permissionKey,
       enabled,
     });

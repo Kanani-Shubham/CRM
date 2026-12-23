@@ -1,11 +1,13 @@
+import { collection, limit, onSnapshot, query, where } from "firebase/firestore";
 import { Hash, Link2, MessageSquare, Plus, Send } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Avatar, Badge, Button, Card, Modal, Skeleton, cn } from "@/components/ui/Primitives";
 import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
+import { getFirebaseClient } from "@/lib/firebase";
 
 interface Channel {
-  id: number;
+  id: string;
   slug: string;
   name: string;
   description: string;
@@ -14,7 +16,7 @@ interface Channel {
 }
 
 interface ChannelMsg {
-  id: number;
+  id: string;
   body: string;
   attachment_label: string;
   attachment_url: string;
@@ -27,9 +29,9 @@ export function CommunicationPage() {
   const { pushToast } = useToast();
 
   const [channels, setChannels] = useState<Channel[]>([]);
-  const [staff, setStaff] = useState<Array<{ id: number; full_name: string }>>([]);
+  const [staff, setStaff] = useState<Array<{ id: string; full_name: string; designation?: string }>>([]);
   const [canCreate, setCanCreate] = useState(false);
-  const [activeId, setActiveId] = useState<number | null>(null);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChannelMsg[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -45,7 +47,7 @@ export function CommunicationPage() {
     try {
       const res = await apiRequest<{
         channels: Channel[];
-        staff: Array<{ id: number; full_name: string }>;
+        staff: Array<{ id: string; full_name: string; designation?: string }>;
         canCreateChannel: boolean;
       }>("/api/channels");
       setChannels(res.channels);
@@ -57,7 +59,7 @@ export function CommunicationPage() {
     }
   }, []);
 
-  const loadMessages = useCallback(async (cid: number) => {
+  const loadMessages = useCallback(async (cid: string) => {
     const res = await apiRequest<{ messages: ChannelMsg[] }>(`/api/channels/${cid}/messages`);
     setMessages(res.messages);
   }, []);
@@ -67,7 +69,39 @@ export function CommunicationPage() {
   }, [loadChannels]);
 
   useEffect(() => {
-    if (activeId) void loadMessages(activeId);
+    if (!activeId) return;
+    void loadMessages(activeId);
+
+    // Real-time Firestore listener refreshes channel messages live when authorized
+    let unsub: (() => void) | undefined;
+    try {
+      const { db } = getFirebaseClient();
+      const q = query(
+        collection(db, "channelMessages"),
+        where("channelId", "==", activeId),
+        limit(100)
+      );
+      let first = true;
+      unsub = onSnapshot(
+        q,
+        () => {
+          if (first) {
+            first = false;
+            return;
+          }
+          void loadMessages(activeId);
+        },
+        () => {
+          // Graceful fallback: initial API fetch already populated messages
+        }
+      );
+    } catch {
+      // Fallback already handled above
+    }
+
+    return () => {
+      if (unsub) unsub();
+    };
   }, [activeId, loadMessages]);
 
   const sendMessage = async (e: FormEvent) => {
@@ -95,7 +129,7 @@ export function CommunicationPage() {
   const createChannel = async (e: FormEvent) => {
     e.preventDefault();
     try {
-      const res = await apiRequest<{ id: number }>("/api/channels", {
+      const res = await apiRequest<{ id: string }>("/api/channels", {
         method: "POST",
         body: JSON.stringify(newCh),
       });

@@ -1,11 +1,11 @@
-import { CheckCircle2, ExternalLink, FileText, Plus } from "lucide-react";
+import { CheckCircle2, Download, ExternalLink, FileText, Plus } from "lucide-react";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { Badge, Button, Card, EmptyState, Modal, Skeleton } from "@/components/ui/Primitives";
 import { useToast } from "@/context/ToastContext";
-import { apiRequest } from "@/lib/api";
+import { apiRequest, downloadAuthorizedFile } from "@/lib/api";
 
 interface HrDoc {
-  id: number;
+  id: string;
   title: string;
   category: string;
   description: string;
@@ -47,7 +47,7 @@ export function HrDocumentsPage() {
     void load();
   }, [load]);
 
-  const acknowledge = async (id: number) => {
+  const acknowledge = async (id: string) => {
     await apiRequest(`/api/hr-documents/${id}/acknowledge`, { method: "POST" });
     pushToast("Document acknowledged", "success");
     await load();
@@ -120,16 +120,34 @@ export function HrDocumentsPage() {
                   {doc.ack_count} team acknowledgement{doc.ack_count === 1 ? "" : "s"}
                 </span>
                 <div className="flex items-center gap-2">
-                  {doc.file_url && (
-                    <a
-                      href={doc.file_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
-                    >
-                      View <ExternalLink className="h-3.5 w-3.5" />
-                    </a>
-                  )}
+                  {doc.file_url &&
+                    (doc.file_url.startsWith("/api/") ? (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() =>
+                          void downloadAuthorizedFile(doc.file_url, doc.title).catch((err) =>
+                            pushToast(
+                              "Download failed",
+                              "error",
+                              err instanceof Error ? err.message : undefined
+                            )
+                          )
+                        }
+                        icon={<Download className="h-3.5 w-3.5" />}
+                      >
+                        Download
+                      </Button>
+                    ) : (
+                      <a
+                        href={doc.file_url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
+                      >
+                        View <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    ))}
                   {doc.isAcknowledged ? (
                     <Badge tone="success">
                       <CheckCircle2 className="h-3.5 w-3.5" />

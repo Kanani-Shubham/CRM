@@ -1,0 +1,96 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isEmailVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function userDoc() {
+      return firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isApproved() {
+      return isEmailVerified()
+        && firestore.exists(/databases/(default)/documents/users/$(request.auth.uid))
+        && userDoc().accountStatus == 'approved';
+    }
+
+    function hasPerm(permKey) {
+      return isApproved()
+        && firestore.exists(/databases/(default)/documents/rolePermissions/$(userDoc().roleSlug + '__' + permKey));
+    }
+
+    function isProjectMember(projectId) {
+      return isApproved()
+        && (
+          firestore.exists(/databases/(default)/documents/projectMembers/$(projectId + '__' + request.auth.uid))
+          || (
+            firestore.exists(/databases/(default)/documents/projects/$(projectId))
+            && firestore.get(/databases/(default)/documents/projects/$(projectId)).data.managerId == request.auth.uid
+          )
+        );
+    }
+
+    function isAllowedAvatar() {
+      return request.resource.size > 0
+        && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp|gif)');
+    }
+
+    // User profile avatars (approved owner can upload/read; other approved users can read avatars)
+    match /avatars/{uid}/{fileId} {
+      allow read: if isApproved();
+      allow write: if isApproved() && request.auth.uid == uid && isAllowedAvatar();
+      allow delete: if isApproved() && (request.auth.uid == uid || hasPerm('employees.manage'));
+    }
+
+    // Confidential employee documents (owner or employees.manage admin)
+    match /employees/{uid}/documents/{fileId} {
+      allow read: if isApproved() && (request.auth.uid == uid || hasPerm('employees.manage'));
+      allow write: if false; // Server-mediated uploads via Admin SDK
+    }
+
+    // Project files (project members or project/employee managers)
+    match /projects/{projectId}/{fileId} {
+      allow read: if isApproved()
+        && (hasPerm('projects.manage') || hasPerm('employees.manage') || isProjectMember(projectId));
+      allow write: if false; // Server-mediated uploads via Admin SDK
+    }
+
+    // Task attachments (assignee or tasks.manage_all)
+    match /tasks/{taskId}/{fileId} {
+      allow read: if isApproved()
+        && (
+          hasPerm('tasks.manage_all')
+          || (
+            firestore.exists(/databases/(default)/documents/tasks/$(taskId))
+            && firestore.get(/databases/(default)/documents/tasks/$(taskId)).data.assigneeId == request.auth.uid
+          )
+        );
+      allow write: if false; // Server-mediated uploads via Admin SDK
+    }
+
+    // HR Documents & Policies (always served through RBAC-checked Express API or signed URLs)
+    match /hr-documents/{documentId}/{fileId} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // Managed Files & Versions (always served through RBAC-checked Express API or signed URLs)
+    match /managed-files/{fileId}/versions/{versionId} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // Default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
+

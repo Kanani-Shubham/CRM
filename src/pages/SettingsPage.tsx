@@ -6,10 +6,10 @@ import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
 
 interface SettingsMeta {
-  departments: Array<{ id: number; name: string; description: string }>;
+  departments: Array<{ id: string; name: string; description: string }>;
   companySettings: Record<string, string>;
   permissionsMatrix: Array<{
-    id: number;
+    id: string;
     slug: string;
     name: string;
     description: string;
@@ -17,7 +17,7 @@ interface SettingsMeta {
   }> | null;
   allPermissions: Array<{ key: string; category: string; description: string }> | null;
   auditLogs: Array<{
-    id: number;
+    id: string;
     action: string;
     target_type: string;
     target_id: string;
@@ -112,7 +112,7 @@ export function SettingsPage() {
     }
   };
 
-  const toggleRolePerm = async (roleId: number, permissionKey: string, enabled: boolean) => {
+  const toggleRolePerm = async (roleId: string, permissionKey: string, enabled: boolean) => {
     try {
       await apiRequest("/api/settings/role-permissions", {
         method: "PUT",
@@ -289,6 +289,9 @@ export function SettingsPage() {
       {meta.auditLogs && (
         <Card>
           <h2 className="text-[17px] font-semibold">System Audit Logs</h2>
+          {meta.auditLogs.length === 0 ? (
+            <p className="mt-3 text-[13px] text-[var(--gs-muted)]">No audit events recorded yet.</p>
+          ) : (
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-left text-[13px]">
               <thead>
@@ -319,6 +322,7 @@ export function SettingsPage() {
               </tbody>
             </table>
           </div>
+          )}
         </Card>
       )}
     </div>

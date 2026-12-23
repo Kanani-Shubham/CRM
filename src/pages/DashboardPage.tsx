@@ -81,12 +81,12 @@ export function DashboardPage() {
     hasPermission("dashboard.manager") ? "manager" : "personal"
   );
   const [attLoading, setAttLoading] = useState(false);
-  const [updatingTaskId, setUpdatingTaskId] = useState<number | null>(null);
+  const [updatingTaskId, setUpdatingTaskId] = useState<string | null>(null);
   const [rosterFilter, setRosterFilter] = useState<"all" | "present" | "unmarked">("all");
 
   // Leave decision modal state
   const [leaveModal, setLeaveModal] = useState<{
-    id: number;
+    id: string;
     employeeName: string;
     decision: "approved" | "rejected";
   } | null>(null);
@@ -153,7 +153,7 @@ export function DashboardPage() {
     }
   };
 
-  const handleTaskStatusChange = async (taskId: number, status: TaskStatus) => {
+  const handleTaskStatusChange = async (taskId: string, status: TaskStatus) => {
     setUpdatingTaskId(taskId);
     try {
       await apiRequest(`/api/tasks/${taskId}/status`, {
@@ -415,9 +415,17 @@ export function DashboardPage() {
                   <span className="text-[13px] text-[var(--gs-muted)]">leave requests</span>
                 </div>
                 <div className="mt-2.5 flex items-center justify-between text-[12px]">
-                  <span className="text-[var(--gs-muted)]">Action required</span>
+                  <span className="text-[var(--gs-muted)]">
+                    {data.manager.stats.pendingRegistrationsCount
+                      ? `${data.manager.stats.pendingRegistrationsCount} access req.`
+                      : "Action required"}
+                  </span>
                   <Link
-                    to="/leaves"
+                    to={
+                      data.manager.stats.pendingRegistrationsCount
+                        ? "/employees"
+                        : "/leaves"
+                    }
                     className="font-medium text-[var(--gs-accent-text)] hover:underline"
                   >
                     Review All →
@@ -455,42 +463,48 @@ export function DashboardPage() {
                 </div>
               </div>
               <div className="h-52 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart
-                    data={data.manager.teamWorkload.map((w) => ({
-                      name: w.full_name.split(" ")[0],
-                      Active: w.active_tasks,
-                      Completed: w.completed_tasks,
-                    }))}
-                    margin={{ top: 6, right: 8, left: -20, bottom: 0 }}
-                  >
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--gs-border)" vertical={false} />
-                    <XAxis
-                      dataKey="name"
-                      interval={0}
-                      tickMargin={6}
-                      tick={{ fill: "var(--gs-muted)", fontSize: 11 }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <YAxis
-                      allowDecimals={false}
-                      tick={{ fill: "var(--gs-muted)", fontSize: 11.5 }}
-                      axisLine={false}
-                      tickLine={false}
-                    />
-                    <Tooltip
-                      contentStyle={{
-                        backgroundColor: "var(--gs-card-solid)",
-                        borderColor: "var(--gs-border)",
-                        borderRadius: "12px",
-                        fontSize: "12.5px",
-                      }}
-                    />
-                    <Bar dataKey="Active" fill="#007AFF" radius={[5, 5, 0, 0]} />
-                    <Bar dataKey="Completed" fill="#93C5FD" radius={[5, 5, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+                {data.manager.teamWorkload.length === 0 ? (
+                  <div className="flex h-full items-center justify-center rounded-xl border border-dashed border-[var(--gs-border)] text-[13px] text-[var(--gs-muted)]">
+                    No team workload data yet.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={data.manager.teamWorkload.map((w) => ({
+                        name: w.full_name.split(" ")[0],
+                        Active: w.active_tasks,
+                        Completed: w.completed_tasks,
+                      }))}
+                      margin={{ top: 6, right: 8, left: -20, bottom: 0 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--gs-border)" vertical={false} />
+                      <XAxis
+                        dataKey="name"
+                        interval={0}
+                        tickMargin={6}
+                        tick={{ fill: "var(--gs-muted)", fontSize: 11 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <YAxis
+                        allowDecimals={false}
+                        tick={{ fill: "var(--gs-muted)", fontSize: 11.5 }}
+                        axisLine={false}
+                        tickLine={false}
+                      />
+                      <Tooltip
+                        contentStyle={{
+                          backgroundColor: "var(--gs-card-solid)",
+                          borderColor: "var(--gs-border)",
+                          borderRadius: "12px",
+                          fontSize: "12.5px",
+                        }}
+                      />
+                      <Bar dataKey="Active" fill="#007AFF" radius={[5, 5, 0, 0]} />
+                      <Bar dataKey="Completed" fill="#93C5FD" radius={[5, 5, 0, 0]} />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </div>
             </Card>
 
@@ -678,29 +692,35 @@ export function DashboardPage() {
                   </Link>
                 </div>
                 <div className="mt-3 space-y-3">
-                  {data.manager.projects.map((p) => (
-                    <Link
-                      key={p.id}
-                      to={`/projects/${p.id}`}
-                      className="block rounded-xl border border-[var(--gs-border)] p-2.5 transition hover:border-[var(--gs-forest)]/40"
-                    >
-                      <div className="flex items-center justify-between text-[13px]">
-                        <span className="font-medium text-[var(--gs-text)] truncate pr-2">
-                          {p.name}
-                        </span>
-                        <span className="font-semibold text-[var(--gs-accent-text)]">
-                          {p.progressPercent}%
-                        </span>
-                      </div>
-                      <div className="mt-1.5">
-                        <AnimatedProgress percent={p.progressPercent} />
-                      </div>
-                      <p className="mt-1 text-[11.5px] text-[var(--gs-muted)]">
-                        {p.completed_tasks}/{p.total_tasks} tasks · Due{" "}
-                        {formatDateReadable(p.deadline)}
-                      </p>
-                    </Link>
-                  ))}
+                  {data.manager.projects.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--gs-muted)] py-3 text-center">
+                      No projects created yet.
+                    </p>
+                  ) : (
+                    data.manager.projects.map((p) => (
+                      <Link
+                        key={p.id}
+                        to={`/projects/${p.id}`}
+                        className="block rounded-xl border border-[var(--gs-border)] p-2.5 transition hover:border-[var(--gs-forest)]/40"
+                      >
+                        <div className="flex items-center justify-between text-[13px]">
+                          <span className="font-medium text-[var(--gs-text)] truncate pr-2">
+                            {p.name}
+                          </span>
+                          <span className="font-semibold text-[var(--gs-accent-text)]">
+                            {p.progressPercent}%
+                          </span>
+                        </div>
+                        <div className="mt-1.5">
+                          <AnimatedProgress percent={p.progressPercent} />
+                        </div>
+                        <p className="mt-1 text-[11.5px] text-[var(--gs-muted)]">
+                          {p.completed_tasks}/{p.total_tasks} tasks · Due{" "}
+                          {formatDateReadable(p.deadline)}
+                        </p>
+                      </Link>
+                    ))
+                  )}
                 </div>
               </Card>
 
@@ -717,20 +737,26 @@ export function DashboardPage() {
                   </Link>
                 </div>
                 <div className="mt-3 space-y-2">
-                  {data.manager.recentAuditLogs.slice(0, 4).map((log) => (
-                    <div key={log.id} className="flex items-start gap-2 text-[12px]">
-                      <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gs-muted)]" />
-                      <div className="min-w-0">
-                        <p className="truncate text-[var(--gs-text)]">
-                          <span className="font-medium">{log.actor_name || "System"}</span>{" "}
-                          <span className="text-[var(--gs-muted)]">{log.action}</span>
-                        </p>
-                        <p className="text-[11px] text-[var(--gs-muted)]">
-                          {new Date(log.created_at).toLocaleString()}
-                        </p>
+                  {data.manager.recentAuditLogs.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--gs-muted)] py-2 text-center">
+                      No activity logged yet.
+                    </p>
+                  ) : (
+                    data.manager.recentAuditLogs.slice(0, 4).map((log) => (
+                      <div key={log.id} className="flex items-start gap-2 text-[12px]">
+                        <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--gs-muted)]" />
+                        <div className="min-w-0">
+                          <p className="truncate text-[var(--gs-text)]">
+                            <span className="font-medium">{log.actor_name || "System"}</span>{" "}
+                            <span className="text-[var(--gs-muted)]">{log.action}</span>
+                          </p>
+                          <p className="text-[11px] text-[var(--gs-muted)]">
+                            {new Date(log.created_at).toLocaleString()}
+                          </p>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
               </Card>
             </div>
@@ -944,23 +970,29 @@ export function DashboardPage() {
                   </Link>
                 </div>
                 <div className="space-y-2.5">
-                  {data.personal.recentAnnouncements.slice(0, 3).map((a) => (
-                    <Link
-                      key={a.id}
-                      to="/announcements"
-                      className="block rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 p-2.5 hover:border-[var(--gs-forest)]/40"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <p className="text-[13px] font-medium text-[var(--gs-text)]">{a.title}</p>
-                        {a.is_pinned === 1 && (
-                          <Pin className="h-3.5 w-3.5 shrink-0 text-[var(--gs-accent-text)]" />
-                        )}
-                      </div>
-                      <p className="mt-1 line-clamp-2 text-[12px] text-[var(--gs-muted)]">
-                        {a.body}
-                      </p>
-                    </Link>
-                  ))}
+                  {data.personal.recentAnnouncements.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--gs-muted)] py-2 text-center">
+                      No announcements yet.
+                    </p>
+                  ) : (
+                    data.personal.recentAnnouncements.slice(0, 3).map((a) => (
+                      <Link
+                        key={a.id}
+                        to="/announcements"
+                        className="block rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 p-2.5 hover:border-[var(--gs-forest)]/40"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="text-[13px] font-medium text-[var(--gs-text)]">{a.title}</p>
+                          {a.is_pinned === 1 && (
+                            <Pin className="h-3.5 w-3.5 shrink-0 text-[var(--gs-accent-text)]" />
+                          )}
+                        </div>
+                        <p className="mt-1 line-clamp-2 text-[12px] text-[var(--gs-muted)]">
+                          {a.body}
+                        </p>
+                      </Link>
+                    ))
+                  )}
                 </div>
               </Card>
 
@@ -980,18 +1012,24 @@ export function DashboardPage() {
                   </Link>
                 </div>
                 <div className="space-y-2">
-                  {data.personal.upcomingHolidays.slice(0, 3).map((h) => (
-                    <div
-                      key={h.id}
-                      className="flex items-center justify-between rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 px-3 py-2"
-                    >
-                      <div>
-                        <p className="text-[13px] font-medium text-[var(--gs-text)]">{h.title}</p>
-                        <p className="text-[11.5px] text-[var(--gs-muted)] capitalize">{h.type}</p>
+                  {data.personal.upcomingHolidays.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--gs-muted)] py-2 text-center">
+                      No upcoming holidays scheduled.
+                    </p>
+                  ) : (
+                    data.personal.upcomingHolidays.slice(0, 3).map((h) => (
+                      <div
+                        key={h.id}
+                        className="flex items-center justify-between rounded-xl border border-[var(--gs-border)] bg-[var(--gs-bg)]/70 px-3 py-2"
+                      >
+                        <div>
+                          <p className="text-[13px] font-medium text-[var(--gs-text)]">{h.title}</p>
+                          <p className="text-[11.5px] text-[var(--gs-muted)] capitalize">{h.type}</p>
+                        </div>
+                        <Badge tone="sage">{formatDateReadable(h.holiday_date)}</Badge>
                       </div>
-                      <Badge tone="sage">{formatDateReadable(h.holiday_date)}</Badge>
-                    </div>
-                  ))}
+                    ))
+                  )}
                 </div>
               </Card>
 
@@ -1008,29 +1046,35 @@ export function DashboardPage() {
                   </Link>
                 </div>
                 <div className="mt-2.5 space-y-2.5">
-                  {data.personal.assignedProjects.map((p) => (
-                    <Link
-                      key={p.id}
-                      to={`/projects/${p.id}`}
-                      className="block rounded-xl border border-[var(--gs-border)] p-2.5 transition hover:border-[var(--gs-forest)]/40"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="truncate text-[13px] font-medium">{p.name}</p>
-                        <span className="text-[12px] font-semibold text-[var(--gs-accent-text)]">
-                          {p.progressPercent}%
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[11.5px] text-[var(--gs-muted)]">
-                        {p.client_name} · Due {formatDateReadable(p.deadline)}
-                      </p>
-                      <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--gs-sage-soft)]">
-                        <div
-                          className="h-full rounded-full bg-[var(--gs-forest)]"
-                          style={{ width: `${p.progressPercent}%` }}
-                        />
-                      </div>
-                    </Link>
-                  ))}
+                  {data.personal.assignedProjects.length === 0 ? (
+                    <p className="text-[12.5px] text-[var(--gs-muted)] py-2 text-center">
+                      No projects assigned yet.
+                    </p>
+                  ) : (
+                    data.personal.assignedProjects.map((p) => (
+                      <Link
+                        key={p.id}
+                        to={`/projects/${p.id}`}
+                        className="block rounded-xl border border-[var(--gs-border)] p-2.5 transition hover:border-[var(--gs-forest)]/40"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="truncate text-[13px] font-medium">{p.name}</p>
+                          <span className="text-[12px] font-semibold text-[var(--gs-accent-text)]">
+                            {p.progressPercent}%
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-[var(--gs-muted)]">
+                          {p.client_name} · Due {formatDateReadable(p.deadline)}
+                        </p>
+                        <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-[var(--gs-sage-soft)]">
+                          <div
+                            className="h-full rounded-full bg-[var(--gs-forest)]"
+                            style={{ width: `${p.progressPercent}%` }}
+                          />
+                        </div>
+                      </Link>
+                    ))
+                  )}
                 </div>
               </Card>
             </div>

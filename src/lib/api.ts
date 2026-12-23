@@ -1,29 +1,111 @@
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
+type TokenGetter = (forceRefresh?: boolean) => Promise<string | null>;
+
+let tokenGetter: TokenGetter | null = null;
+
+export function setAuthTokenGetter(getter: TokenGetter | null): void {
+  tokenGetter = getter;
+}
+
+async function buildAuthHeaders(
+  extraHeaders: HeadersInit | undefined,
+  forceRefresh = false,
+  includeJsonContentType = true
+): Promise<Headers> {
+  const headers = new Headers(extraHeaders || {});
+  if (includeJsonContentType && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (tokenGetter) {
+    const token = await tokenGetter(forceRefresh);
+    if (token) {
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+  }
+  return headers;
+}
+
 export async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(url, {
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {}),
-    },
+  const headers = await buildAuthHeaders(options.headers, false, options.body !== undefined);
+  let res = await fetch(url, {
     ...options,
+    headers,
   });
+
+  // Transparently retry once with a refreshed Firebase ID token if expired
+  if (res.status === 401 && tokenGetter) {
+    const retryHeaders = await buildAuthHeaders(options.headers, true, options.body !== undefined);
+    res = await fetch(url, {
+      ...options,
+      headers: retryHeaders,
+    });
+  }
 
   const contentType = res.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await res.json() : null;
 
   if (!res.ok) {
-    throw new ApiError(res.status, data?.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      res.status,
+      data?.error || `Request failed (${res.status})`,
+      data?.code
+    );
   }
 
   return data as T;
+}
+
+/**
+ * Downloads a protected file or CSV export with Firebase ID token authorization.
+ */
+export async function downloadAuthorizedFile(url: string, fallbackName: string): Promise<void> {
+  const headers = await buildAuthHeaders(undefined, false, false);
+  let res = await fetch(url, { headers });
+  if (res.status === 401 && tokenGetter) {
+    const retryHeaders = await buildAuthHeaders(undefined, true, false);
+    res = await fetch(url, { headers: retryHeaders });
+  }
+  if (!res.ok) {
+    const contentType = res.headers.get("content-type") || "";
+    const errJson = contentType.includes("application/json") ? await res.json() : null;
+    throw new ApiError(res.status, errJson?.error || `Download failed (${res.status})`);
+  }
+
+  const blob = await res.blob();
+  const disposition = res.headers.get("content-disposition") || "";
+  const match = disposition.match(/filename="?([^"]+)"?/i);
+  const filename = match?.[1] || fallbackName;
+
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+/**
+ * Fetches a protected binary (image/PDF/avatar) as a temporary Object URL for inline preview.
+ */
+export async function fetchAuthorizedBlobUrl(url: string): Promise<string> {
+  const headers = await buildAuthHeaders(undefined, false, false);
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    throw new ApiError(res.status, `Preview failed (${res.status})`);
+  }
+  const blob = await res.blob();
+  return URL.createObjectURL(blob);
 }
 
 export function formatMinutesAsHours(totalMinutes: number): string {

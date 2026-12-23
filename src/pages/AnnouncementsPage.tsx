@@ -5,7 +5,7 @@ import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
 
 interface Announcement {
-  id: number;
+  id: string;
   title: string;
   body: string;
   category: string;
@@ -61,7 +61,7 @@ export function AnnouncementsPage() {
     }
   };
 
-  const togglePin = async (id: number) => {
+  const togglePin = async (id: string) => {
     await apiRequest(`/api/announcements/${id}/pin`, { method: "PATCH" });
     await load();
   };

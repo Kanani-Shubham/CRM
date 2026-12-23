@@ -5,8 +5,8 @@ import { useToast } from "@/context/ToastContext";
 import { apiRequest, formatDateReadable } from "@/lib/api";
 
 interface LeaveRow {
-  id: number;
-  user_id: number;
+  id: string;
+  user_id: string;
   leave_type: string;
   start_date: string;
   end_date: string;
@@ -44,7 +44,7 @@ export function LeavesPage() {
   });
 
   const [decisionModal, setDecisionModal] = useState<{
-    id: number;
+    id: string;
     name: string;
     decision: "approved" | "rejected";
   } | null>(null);

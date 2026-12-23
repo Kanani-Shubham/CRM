@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 
 type ThemeMode = "light" | "dark";
 export type WallpaperAtmosphere = "tahoe" | "mist" | "aurora";
@@ -38,7 +38,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     localStorage.setItem("gs_atmosphere", atmosphere);
   }, [atmosphere]);
 
-  const toggleTheme = () => setThemeState((t) => (t === "light" ? "dark" : "light"));
+  const toggleTheme = useCallback(() => {
+    setThemeState((t) => (t === "light" ? "dark" : "light"));
+  }, []);
 
   return (
     <ThemeContext.Provider

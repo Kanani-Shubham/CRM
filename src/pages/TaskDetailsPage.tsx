@@ -17,12 +17,12 @@ import type { TaskStatus } from "@/types/portal";
 
 interface TaskDetailPayload {
   task: {
-    id: number;
-    project_id: number | null;
+    id: string;
+    project_id: string | null;
     project_name: string | null;
     title: string;
     description: string;
-    assignee_id: number | null;
+    assignee_id: string | null;
     assignee_name: string | null;
     assignee_designation: string | null;
     priority: string;
@@ -39,14 +39,14 @@ interface TaskDetailPayload {
     canEditStatus: boolean;
   };
   comments: Array<{
-    id: number;
+    id: string;
     body: string;
     created_at: string;
     author_name: string;
     author_designation: string;
   }>;
-  checklists: Array<{ id: number; label: string; is_done: number }>;
-  activity: Array<{ id: number; action: string; details_json: string; created_at: string; actor_name: string | null }>;
+  checklists: Array<{ id: string; label: string; is_done: number }>;
+  activity: Array<{ id: string; action: string; details_json: string; created_at: string; actor_name: string | null }>;
 }
 
 export function TaskDetailsPage() {
@@ -143,7 +143,7 @@ export function TaskDetailsPage() {
     }
   };
 
-  const toggleChecklist = async (cid: number) => {
+  const toggleChecklist = async (cid: string) => {
     if (!data) return;
     try {
       await apiRequest(`/api/tasks/${data.task.id}/checklists/${cid}`, { method: "PATCH" });

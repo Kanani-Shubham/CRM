@@ -13,13 +13,13 @@ import {
   cn,
 } from "@/components/ui/Primitives";
 import { useToast } from "@/context/ToastContext";
-import { apiRequest, formatDateReadable } from "@/lib/api";
+import { apiRequest, downloadAuthorizedFile, formatDateReadable } from "@/lib/api";
 
 type TabKey = "overview" | "tasks" | "team" | "files" | "timeline" | "comments" | "activity";
 
 interface ProjectDetailResponse {
   project: {
-    id: number;
+    id: string;
     name: string;
     client_name: string;
     is_internal: number;
@@ -33,7 +33,7 @@ interface ProjectDetailResponse {
     progressPercent: number;
   };
   members: Array<{
-    user_id: number;
+    user_id: string;
     role_in_project: string;
     full_name: string;
     designation: string;
@@ -41,7 +41,7 @@ interface ProjectDetailResponse {
     department_name: string;
   }>;
   tasks: Array<{
-    id: number;
+    id: string;
     title: string;
     priority: string;
     status: string;
@@ -50,7 +50,7 @@ interface ProjectDetailResponse {
     aspect_ratio: string;
   }>;
   files: Array<{
-    id: number;
+    id: string;
     folder: string;
     name: string;
     storage_url: string;
@@ -58,14 +58,14 @@ interface ProjectDetailResponse {
     uploaded_by_name: string | null;
   }>;
   comments: Array<{
-    id: number;
+    id: string;
     body: string;
     created_at: string;
     author_name: string;
     author_designation: string;
   }>;
   activity: Array<{
-    id: number;
+    id: string;
     action: string;
     target_type: string;
     target_id: string;
@@ -310,14 +310,32 @@ export function ProjectDetailsPage() {
                           {f.folder} · {f.size_label || "Cloud link"} · By {f.uploaded_by_name}
                         </p>
                       </div>
-                      <a
-                        href={f.storage_url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
-                      >
-                        Open Link ↗
-                      </a>
+                      {f.storage_url.startsWith("/api/") ? (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() =>
+                            void downloadAuthorizedFile(f.storage_url, f.name).catch((err) =>
+                              pushToast(
+                                "Download failed",
+                                "error",
+                                err instanceof Error ? err.message : undefined
+                              )
+                            )
+                          }
+                        >
+                          Download ↓
+                        </Button>
+                      ) : (
+                        <a
+                          href={f.storage_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[13px] font-medium text-[var(--gs-accent-text)] hover:underline"
+                        >
+                          Open Link ↗
+                        </a>
+                      )}
                     </div>
                   ))}
                 </div>

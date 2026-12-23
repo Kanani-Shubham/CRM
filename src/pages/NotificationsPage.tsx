@@ -1,12 +1,16 @@
+import { collection, limit, onSnapshot, query, where } from "firebase/firestore";
 import { Bell, CheckCheck } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Badge, Button, Card, EmptyState, Skeleton, cn } from "@/components/ui/Primitives";
+import { useAuth } from "@/context/AuthContext";
 import { useToast } from "@/context/ToastContext";
 import { apiRequest } from "@/lib/api";
+import { getFirebaseClient } from "@/lib/firebase";
 import type { NotificationItem } from "@/types/portal";
 
 export function NotificationsPage() {
+  const { user } = useAuth();
   const { pushToast } = useToast();
   const navigate = useNavigate();
 
@@ -29,9 +33,48 @@ export function NotificationsPage() {
 
   useEffect(() => {
     void load();
-  }, [load]);
+    if (!user) return;
+    let unsub: (() => void) | undefined;
+    try {
+      const { db } = getFirebaseClient();
+      const q = query(
+        collection(db, "notifications"),
+        where("userId", "==", user.uid),
+        limit(50)
+      );
+      unsub = onSnapshot(
+        q,
+        (snap) => {
+          const list: NotificationItem[] = snap.docs
+            .map((d) => {
+              const n = d.data() || {};
+              const created = n.createdAt?.toDate ? n.createdAt.toDate().toISOString() : new Date().toISOString();
+              return {
+                id: d.id,
+                type: String(n.type || "general"),
+                title: String(n.title || ""),
+                body: String(n.body || ""),
+                link: String(n.link || ""),
+                isRead: Boolean(n.isRead),
+                created_at: created,
+              };
+            })
+            .sort((a, b) => b.created_at.localeCompare(a.created_at));
+          setItems(list);
+          setUnreadCount(list.filter((n) => !n.isRead).length);
+          setLoading(false);
+        },
+        () => {}
+      );
+    } catch {
+      // Fallback API load already executed
+    }
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [load, user]);
 
-  const markRead = async (id: number) => {
+  const markRead = async (id: string) => {
     await apiRequest(`/api/notifications/${id}/read`, { method: "PATCH" });
     setItems((prev) => prev.map((n) => (n.id === id ? { ...n, isRead: true } : n)));
     setUnreadCount((c) => Math.max(0, c - 1));

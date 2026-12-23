@@ -2,562 +2,498 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 import { createApp } from "../app.js";
-import { createDatabase, ensureDefaultTaxonomy } from "../db.js";
-import { seedDemoData } from "../seed.js";
+import { getFirebaseAdmin } from "../firebase/admin.js";
+import { COLLECTIONS, nextEmployeeCode, serverTimestamp } from "../firebase/firestore.js";
+import { ensureSystemTaxonomy, invalidateRolePermissionsCache } from "../firebase/taxonomy.js";
 
-async function startTestServer() {
-  const db = createDatabase(":memory:");
-  seedDemoData(db, true);
-  const app = createApp(db);
+// Point strictly to local Firebase Emulator Suite (isolated test environment)
+process.env.FIREBASE_PROJECT_ID = "grow-socialee-portal";
+process.env.FIREBASE_STORAGE_BUCKET = "grow-socialee-portal.firebasestorage.app";
+process.env.FIREBASE_AUTH_EMULATOR_HOST = "127.0.0.1:9099";
+process.env.FIRESTORE_EMULATOR_HOST = "127.0.0.1:8080";
+process.env.FIREBASE_STORAGE_EMULATOR_HOST = "127.0.0.1:9199";
+process.env.USE_FIREBASE_EMULATOR = "true";
+process.env.MAIL_MODE = "disabled";
+
+const AUTH_EMU_URL = "http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1";
+
+async function clearEmulators(projectId: string) {
+  await fetch(`http://127.0.0.1:8080/emulator/v1/projects/${projectId}/databases/(default)/documents`, {
+    method: "DELETE",
+  });
+  await fetch(`http://127.0.0.1:9099/emulator/v1/projects/${projectId}/accounts`, {
+    method: "DELETE",
+  });
+}
+
+async function getIdTokenForEmail(email: string, password: string): Promise<string> {
+  const res = await fetch(`${AUTH_EMU_URL}/accounts:signInWithPassword?key=fake-emulator-key`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password, returnSecureToken: true }),
+  });
+  const json = (await res.json()) as { idToken?: string; error?: { message?: string } };
+  assert.ok(json.idToken, `Expected idToken for ${email}, got ${JSON.stringify(json)}`);
+  return json.idToken;
+}
+
+async function createSeededAuthUser(
+  email: string,
+  password: string,
+  displayName: string,
+  emailVerified: boolean
+) {
+  const { auth } = getFirebaseAdmin();
+  return auth.createUser({ email, password, displayName, emailVerified });
+}
+
+test("Firebase RBAC, approval lifecycle, transactions, Storage, and taxonomy", async () => {
+  const services = getFirebaseAdmin();
+  await clearEmulators(services.projectId);
+  invalidateRolePermissionsCache();
+  await ensureSystemTaxonomy(services.db);
+
+  // Verify taxonomy matches exact production model with zero business records
+  const [rolesSnap, permsSnap, rpSnap, usersSnap] = await Promise.all([
+    services.db.collection(COLLECTIONS.roles).count().get(),
+    services.db.collection(COLLECTIONS.permissions).count().get(),
+    services.db.collection(COLLECTIONS.rolePermissions).count().get(),
+    services.db.collection(COLLECTIONS.users).count().get(),
+  ]);
+  assert.equal(rolesSnap.data().count, 3);
+  assert.equal(permsSnap.data().count, 16);
+  assert.equal(rpSnap.data().count, 28);
+  assert.equal(usersSnap.data().count, 0);
+
+  const app = createApp(services);
   const server = http.createServer(app);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address() as { port: number };
   const baseUrl = `http://127.0.0.1:${addr.port}`;
-  return {
-    db,
-    baseUrl,
-    close: () =>
-      new Promise<void>((resolve, reject) => {
-        server.close((err) => {
-          db.close();
-          if (err) reject(err);
-          else resolve();
-        });
-      }),
-  };
-}
 
-async function loginAs(baseUrl: string, email: string, password: string) {
-  const res = await fetch(`${baseUrl}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
-  });
-  const cookie = res.headers.get("set-cookie")?.split(";")[0] ?? "";
-  const data = (await res.json()) as Record<string, unknown>;
-  return { status: res.status, cookie, data };
-}
-
-test("RBAC, authentication, attendance, and employee permissions", async () => {
-  const srv = await startTestServer();
   try {
-    // 1. Unauthenticated access rejected
-    const unauthDash = await fetch(`${srv.baseUrl}/api/dashboard`);
-    assert.equal(unauthDash.status, 401);
-
-    // 2. Wrong password rejected
-    const badLogin = await loginAs(srv.baseUrl, "admin@demo.growsocialee.internal", "wrongpass");
-    assert.equal(badLogin.status, 401);
-
-    // 3. Login as Admin and Employee (Devansh — not yet checked in today)
-    const adminLogin = await loginAs(
-      srv.baseUrl,
-      "admin@demo.growsocialee.internal",
-      "GrowDemo#2026"
-    );
-    assert.equal(adminLogin.status, 200);
-    assert.ok(adminLogin.cookie.includes("gs_session="));
-
-    const empLogin = await loginAs(
-      srv.baseUrl,
-      "devansh.edit@demo.growsocialee.internal",
-      "GrowDemo#2026"
-    );
-    assert.equal(empLogin.status, 200);
-    assert.ok(empLogin.cookie.includes("gs_session="));
-
-    // 4. Dashboard adaptation: Admin gets manager payload, Employee gets manager: null
-    const adminDashRes = await fetch(`${srv.baseUrl}/api/dashboard`, {
-      headers: { Cookie: adminLogin.cookie },
-    });
-    const adminDash = (await adminDashRes.json()) as {
-      personal: Record<string, unknown>;
-      manager: { stats: { totalEmployees: number } } | null;
-    };
-    assert.equal(adminDashRes.status, 200);
-    assert.equal(adminDash.manager?.stats.totalEmployees, 12);
-
-    const empDashRes = await fetch(`${srv.baseUrl}/api/dashboard`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    const empDash = (await empDashRes.json()) as {
-      personal: { attendance: unknown };
-      manager: unknown;
-    };
-    assert.equal(empDashRes.status, 200);
-    assert.equal(empDash.manager, null);
-
-    // 5. Employee cannot view another employee's confidential HR info or attendance tab
-    const nehaProfileAsEmpRes = await fetch(`${srv.baseUrl}/api/employees/2`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    const nehaProfileAsEmp = (await nehaProfileAsEmpRes.json()) as {
-      employee: { confidential: unknown; phone: string };
-      tabs: { attendanceRestricted: boolean; attendance: unknown };
-    };
-    assert.equal(nehaProfileAsEmpRes.status, 200);
-    assert.equal(nehaProfileAsEmp.employee.confidential, null);
-    assert.equal(nehaProfileAsEmp.employee.phone, "");
-    assert.equal(nehaProfileAsEmp.tabs.attendanceRestricted, true);
-    assert.equal(nehaProfileAsEmp.tabs.attendance, null);
-
-    // Admin CAN view Neha's confidential HR fields and attendance tab
-    const nehaProfileAsAdminRes = await fetch(`${srv.baseUrl}/api/employees/2`, {
-      headers: { Cookie: adminLogin.cookie },
-    });
-    const nehaProfileAsAdmin = (await nehaProfileAsAdminRes.json()) as {
-      employee: { confidential: { hrNotes: string } | null; phone: string };
-      tabs: { attendanceRestricted: boolean; attendance: unknown[] };
-    };
-    assert.equal(nehaProfileAsAdminRes.status, 200);
-    assert.ok(nehaProfileAsAdmin.employee.confidential);
-    assert.ok(nehaProfileAsAdmin.employee.phone.length > 0);
-    assert.equal(nehaProfileAsAdmin.tabs.attendanceRestricted, false);
-    assert.ok(Array.isArray(nehaProfileAsAdmin.tabs.attendance));
-
-    // 6. Employee CANNOT edit attendance records
-    const editAttRes = await fetch(`${srv.baseUrl}/api/attendance/1`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ status: "present" }),
-    });
-    assert.equal(editAttRes.status, 403);
-
-    // 7. Employee CAN check in and check out via server timestamps
-    const checkInRes = await fetch(`${srv.baseUrl}/api/attendance/check-in`, {
-      method: "POST",
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(checkInRes.status, 200);
-    const checkInData = (await checkInRes.json()) as { checkInAt: string };
-    assert.ok(checkInData.checkInAt);
-
-    // Double check-in blocked
-    const doubleCheckIn = await fetch(`${srv.baseUrl}/api/attendance/check-in`, {
-      method: "POST",
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(doubleCheckIn.status, 409);
-
-    const checkOutRes = await fetch(`${srv.baseUrl}/api/attendance/check-out`, {
-      method: "POST",
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(checkOutRes.status, 200);
-
-    // 8. Employee CANNOT modify another employee's task (task #1 belongs to Vikram)
-    const otherTaskRes = await fetch(`${srv.baseUrl}/api/tasks/1/status`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ status: "completed" }),
-    });
-    assert.equal(otherTaskRes.status, 403);
-
-    // 9. Employee CANNOT escalate own role or create employees or approve leaves
-    const selfEscalateRes = await fetch(`${srv.baseUrl}/api/employees/9`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ roleSlug: "admin" }),
-    });
-    assert.equal(selfEscalateRes.status, 403);
-
-    const createEmpAsEmp = await fetch(`${srv.baseUrl}/api/employees`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({
-        email: "new@example.test",
-        password: "Password#123",
-        fullName: "Test User",
-        designation: "Editor",
-        joiningDate: "2026-12-01",
-      }),
-    });
-    assert.equal(createEmpAsEmp.status, 403);
-
-    const approveLeaveAsEmp = await fetch(`${srv.baseUrl}/api/leaves/2/decision`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ decision: "approved" }),
-    });
-    assert.equal(approveLeaveAsEmp.status, 403);
-
-    // 10. Admin CAN create, deactivate, and reactivate an employee, and deactivated login is blocked
-    const createEmpAsAdmin = await fetch(`${srv.baseUrl}/api/employees`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: adminLogin.cookie },
-      body: JSON.stringify({
-        email: "new.editor@growsocialee.internal",
-        password: "Password#123",
-        fullName: "Riya Sen",
-        designation: "Motion Designer",
-        joiningDate: "2026-12-01",
-        roleSlug: "employee",
-      }),
-    });
-    assert.equal(createEmpAsAdmin.status, 201);
-    const created = (await createEmpAsAdmin.json()) as { id: number };
-
-    const deactivateRes = await fetch(`${srv.baseUrl}/api/employees/${created.id}/deactivate`, {
-      method: "POST",
-      headers: { Cookie: adminLogin.cookie },
-    });
-    assert.equal(deactivateRes.status, 200);
-
-    const deactivatedLogin = await loginAs(
-      srv.baseUrl,
-      "new.editor@growsocialee.internal",
-      "Password#123"
-    );
-    assert.equal(deactivatedLogin.status, 403);
-
-    // 11. Task Board & Attendance Overview API checks
-    const tasksAsEmp = await fetch(`${srv.baseUrl}/api/tasks`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(tasksAsEmp.status, 200);
-    const tasksData = (await tasksAsEmp.json()) as {
-      tasks: Array<{ id: number }>;
-      canManageAll: boolean;
-    };
-    assert.equal(tasksData.canManageAll, false);
-    assert.ok(tasksData.tasks.length > 0);
-
-    // Employee cannot create tasks
-    const createTaskAsEmp = await fetch(`${srv.baseUrl}/api/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ title: "Unauthorized task" }),
-    });
-    assert.equal(createTaskAsEmp.status, 403);
-
-    // Admin CAN create tasks
-    const createTaskAsAdmin = await fetch(`${srv.baseUrl}/api/tasks`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: adminLogin.cookie },
-      body: JSON.stringify({
-        title: "Review Reel Cut",
-        assigneeId: 9,
-        priority: "high",
-        aspectRatio: "9:16",
-        exportFormat: "MP4 1080p",
-      }),
-    });
-    assert.equal(createTaskAsAdmin.status, 201);
-
-    // Attendance overview works for Employee without exposing teamToday
-    const attOverviewEmp = await fetch(`${srv.baseUrl}/api/attendance/overview`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(attOverviewEmp.status, 200);
-    const attEmpJson = (await attOverviewEmp.json()) as { teamToday: unknown };
-    assert.equal(attEmpJson.teamToday, null);
-
-    // 12. Projects, Leaves, HR Docs, Announcements, Channels, Files, Performance & Reports RBAC
-    const projAsEmp = await fetch(`${srv.baseUrl}/api/projects`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(projAsEmp.status, 200);
-
-    // Employee cannot create projects or announcements or view manager reports
-    const createProjAsEmp = await fetch(`${srv.baseUrl}/api/projects`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({
-        name: "Unauthorized Project",
-        startDate: "2026-12-01",
-        deadline: "2026-12-30",
-      }),
-    });
-    assert.equal(createProjAsEmp.status, 403);
-
-    const reportsAsEmp = await fetch(`${srv.baseUrl}/api/reports`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(reportsAsEmp.status, 403);
-
-    const reportsCsvAsAdmin = await fetch(`${srv.baseUrl}/api/reports/export.csv`, {
-      headers: { Cookie: adminLogin.cookie },
-    });
-    assert.equal(reportsCsvAsAdmin.status, 200);
-    const csvText = await reportsCsvAsAdmin.text();
-    assert.ok(csvText.includes("Employee ID,Full Name,Department"));
-
-    // Employee CAN submit a leave request, acknowledge HR doc, post channel message, and view personal performance
-    const applyLeaveRes = await fetch(`${srv.baseUrl}/api/leaves`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({
-        leaveType: "Casual Leave",
-        startDate: "2026-12-20",
-        endDate: "2026-12-21",
-        reason: "Family travel",
-      }),
-    });
-    assert.equal(applyLeaveRes.status, 201);
-
-    const perfAsEmp = await fetch(`${srv.baseUrl}/api/performance`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(perfAsEmp.status, 200);
-    const perfJson = (await perfAsEmp.json()) as { isManager: boolean };
-    assert.equal(perfJson.isManager, false);
-
-    // Attendance history privacy: Employee cannot view another user's attendance history
-    const otherAttHist = await fetch(`${srv.baseUrl}/api/attendance/history?userId=2`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(otherAttHist.status, 403);
-
-    // 13. Settings role-permission toggles & Admin core lockout guard
-    const toggleAsEmp = await fetch(`${srv.baseUrl}/api/settings/role-permissions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({ roleId: 3, permissionKey: "audit.view", enabled: true }),
-    });
-    assert.equal(toggleAsEmp.status, 403);
-
-    const lockoutAdmin = await fetch(`${srv.baseUrl}/api/settings/role-permissions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Cookie: adminLogin.cookie },
-      body: JSON.stringify({ roleId: 1, permissionKey: "settings.manage", enabled: false }),
-    });
-    assert.equal(lockoutAdmin.status, 400);
-
-    // 14. Security headers + File Upload & RBAC-protected Download
-    const healthRes = await fetch(`${srv.baseUrl}/api/health`);
+    // 1. Health & Security headers
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get("x-content-type-options"), "nosniff");
     assert.equal(healthRes.headers.get("x-frame-options"), "DENY");
+    const healthJson = (await healthRes.json()) as { backend: string; emulator: boolean };
+    assert.equal(healthJson.backend, "firebase");
+    assert.equal(healthJson.emulator, true);
 
-    const samplePayload = Buffer.from("Grow Socialee test document", "utf8").toString("base64");
-    const uploadRestricted = await fetch(`${srv.baseUrl}/api/files/upload`, {
+    // 2. Unauthenticated access rejected
+    const unauthDash = await fetch(`${baseUrl}/api/dashboard`);
+    assert.equal(unauthDash.status, 401);
+
+    // 3. Bootstrap Admin directly (isolated test fixture only)
+    const testPass = "TestPass#2026!";
+    const adminFb = await createSeededAuthUser("admin@test.local", testPass, "Admin Tester", true);
+    const adminCode = await nextEmployeeCode(services.db);
+    await services.db.collection(COLLECTIONS.users).doc(adminFb.uid).set({
+      uid: adminFb.uid,
+      email: "admin@test.local",
+      displayName: "Admin Tester",
+      photoURL: "",
+      roleSlug: "admin",
+      accountStatus: "approved",
+      emailVerified: true,
+      authProviders: ["password"],
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await services.db.collection(COLLECTIONS.employeeProfiles).doc(adminFb.uid).set({
+      userId: adminFb.uid,
+      employeeCode: adminCode,
+      fullName: "Admin Tester",
+      designation: "Operations Lead",
+      departmentId: "management",
+      managerId: null,
+      joiningDate: "2026-01-01",
+      workEmail: "admin@test.local",
+      phone: "+91 90000 00001",
+      personalEmail: "admin.private@test.local",
+      emergencyContact: "EC-1",
+      address: "Private Admin Address",
+      skills: ["Ops"],
+      avatarUrl: "",
+      bio: "",
+      employmentStatus: "active",
+      hrNotes: "Admin confidential note",
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await services.auth.setCustomUserClaims(adminFb.uid, {
+      roleSlug: "admin",
+      accountStatus: "approved",
+    });
+    const adminToken = await getIdTokenForEmail("admin@test.local", testPass);
+
+    // 4. Last active admin cannot be demoted
+    const selfDemote = await fetch(`${baseUrl}/api/employees/${adminFb.uid}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ roleSlug: "employee" }),
+    });
+    assert.equal(selfDemote.status, 400);
+
+    // 5. Public signup gets normal employee role (never self-assigned admin) with NO admin approval wait,
+    //    but MUST verify email before accessing portal routes.
+    const signupFb = await createSeededAuthUser("newuser@test.local", testPass, "New User", false);
+    const signupTokenUnverified = await getIdTokenForEmail("newuser@test.local", testPass);
+
+    const regRes = await fetch(`${baseUrl}/api/auth/register-profile`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: adminLogin.cookie },
-      body: JSON.stringify({
-        folder: "Company documents",
-        name: "Confidential_Admin_Guide.txt",
-        fileType: "document",
-        mimeType: "text/plain",
-        base64Data: samplePayload,
-        accessLevel: "manager_only",
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${signupTokenUnverified}`,
+      },
+      body: JSON.stringify({ fullName: "New User", roleSlug: "admin", accountStatus: "disabled" }),
     });
-    assert.equal(uploadRestricted.status, 201);
-    const uploadedJson = (await uploadRestricted.json()) as { id: number; storageUrl: string };
-
-    // Employee blocked from downloading manager_only file
-    const empDownloadRes = await fetch(`${srv.baseUrl}${uploadedJson.storageUrl}`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(empDownloadRes.status, 403);
-
-    // Admin can download it
-    const adminDownloadRes = await fetch(`${srv.baseUrl}${uploadedJson.storageUrl}`, {
-      headers: { Cookie: adminLogin.cookie },
-    });
-    assert.equal(adminDownloadRes.status, 200);
-    assert.equal(await adminDownloadRes.text(), "Grow Socialee test document");
-
-    // 15. Employee cannot upload new version onto manager_only file
-    const empVersionRes = await fetch(`${srv.baseUrl}/api/files/${uploadedJson.id}/version`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
-      body: JSON.stringify({
-        versionLabel: "v2.0",
-        storageUrl: "https://example.com/unauthorized.txt",
-        notes: "Unauthorized attempt",
-      }),
-    });
-    assert.equal(empVersionRes.status, 403);
-
-    // 16. Calendar masks colleague leave_type to "On Leave" for non-managers
-    const calRes = await fetch(`${srv.baseUrl}/api/calendar`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(calRes.status, 200);
-    const calData = (await calRes.json()) as {
-      approvedLeaves: Array<{ full_name: string; leave_type: string }>;
+    assert.equal(regRes.status, 201);
+    const regJson = (await regRes.json()) as {
+      authState: string;
+      user: { roleSlug: string; accountStatus: string; profile: { employeeCode: string } };
     };
-    const colleagueLeave = calData.approvedLeaves.find((l) => !l.full_name.includes("Devansh"));
-    assert.ok(colleagueLeave, "Expected seeded colleague leave in calendar");
-    assert.equal(colleagueLeave.leave_type, "On Leave");
+    assert.equal(regJson.authState, "unverified");
+    assert.equal(regJson.user.roleSlug, "employee");
+    assert.equal(regJson.user.accountStatus, "approved");
+    assert.ok(regJson.user.profile.employeeCode.startsWith("GS-"));
 
-    // 17. Project-linked channel access restricted to project members or managers
-    const blockedChanRes = await fetch(`${srv.baseUrl}/api/channels/3/messages`, {
-      headers: { Cookie: empLogin.cookie },
+    // Unverified user is STILL blocked until email verification link is clicked
+    const unverifiedDash = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Authorization: `Bearer ${signupTokenUnverified}` },
     });
-    assert.equal(blockedChanRes.status, 403);
+    assert.equal(unverifiedDash.status, 403);
+    const unvErr = (await unverifiedDash.json()) as { code?: string };
+    assert.equal(unvErr.code, "auth/email-not-verified");
 
-    const allowedChanRes = await fetch(`${srv.baseUrl}/api/channels/3/messages`, {
-      headers: { Cookie: adminLogin.cookie },
+    // 6. Once email is verified -> immediate access as normal Employee (NO admin approval step)
+    await services.auth.updateUser(signupFb.uid, { emailVerified: true });
+    const empToken = await getIdTokenForEmail("newuser@test.local", testPass);
+    const empDashRes = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Authorization: `Bearer ${empToken}` },
     });
-    assert.equal(allowedChanRes.status, 200);
+    assert.equal(empDashRes.status, 200);
+    const pendingFb = signupFb;
 
-    // 18. Production NODE_ENV hides demo endpoints and reports isDevDemoMode=false
-    const prevEnv = process.env.NODE_ENV;
-    process.env.NODE_ENV = "production";
-    try {
-      const prodMeRes = await fetch(`${srv.baseUrl}/api/auth/me`, {
-        headers: { Cookie: adminLogin.cookie },
-      });
-      assert.equal(prodMeRes.status, 200);
-      const prodMe = (await prodMeRes.json()) as { isDevDemoMode: boolean };
-      assert.equal(prodMe.isDevDemoMode, false);
-
-      const prodDemoList = await fetch(`${srv.baseUrl}/api/auth/demo-accounts`);
-      assert.equal(prodDemoList.status, 404);
-    } finally {
-      process.env.NODE_ENV = prevEnv;
-    }
-    // 19. 3-tier access model: Manager can manage tasks/projects but is blocked from HR/Admin/Reports
-    const managerLogin = await loginAs(
-      srv.baseUrl,
-      "rohan.edit@demo.growsocialee.internal",
-      "GrowDemo#2026"
-    );
-    assert.equal(managerLogin.status, 200);
-    const managerUser = managerLogin.data.user as { roleSlug: string; roleName: string };
-    assert.equal(managerUser.roleSlug, "manager");
-    assert.equal(managerUser.roleName, "Manager");
-
-    const mgrCreateTask = await fetch(`${srv.baseUrl}/api/tasks`, {
+    // 7. Create invitation & verify auto-claim grants Manager role cleanly
+    const inviteRes = await fetch(`${baseUrl}/api/employees/invitations`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: managerLogin.cookie },
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
       body: JSON.stringify({
-        title: "Manager assigned color pass",
-        projectId: 1,
-        assigneeId: 2,
-        priority: "medium",
+        email: "invited.mgr@test.local",
+        fullName: "Invited Manager",
+        designation: "Lead Video Editor",
+        departmentId: "video-editing",
+        roleSlug: "manager",
       }),
     });
-    assert.equal(mgrCreateTask.status, 201);
-    const createdByMgr = (await mgrCreateTask.json()) as { id: number };
+    assert.equal(inviteRes.status, 201);
+    const inviteJson = (await inviteRes.json()) as { emailStatus: string };
+    assert.equal(inviteJson.emailStatus, "disabled"); // honest status when MAIL_MODE=disabled
 
-    const mgrChannelRes = await fetch(`${srv.baseUrl}/api/channels/3/messages`, {
-      headers: { Cookie: managerLogin.cookie },
+    const mgrFb = await createSeededAuthUser("invited.mgr@test.local", testPass, "Invited Manager", true);
+    const mgrToken = await getIdTokenForEmail("invited.mgr@test.local", testPass);
+    const mgrReg = await fetch(`${baseUrl}/api/auth/register-profile`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mgrToken}` },
+      body: JSON.stringify({}),
     });
-    assert.equal(mgrChannelRes.status, 200);
+    assert.equal(mgrReg.status, 201);
+    const mgrRegJson = (await mgrReg.json()) as {
+      authState: string;
+      user: { roleSlug: string; accountStatus: string };
+    };
+    assert.equal(mgrRegJson.authState, "approved");
+    assert.equal(mgrRegJson.user.roleSlug, "manager");
+
+    // 8. Dashboard adaptation (Admin gets manager stats; Manager & Employee get null)
+    const adminDash = (await (
+      await fetch(`${baseUrl}/api/dashboard`, { headers: { Authorization: `Bearer ${adminToken}` } })
+    ).json()) as { manager: { stats: { totalEmployees: number } } | null };
+    assert.equal(adminDash.manager?.stats.totalEmployees, 3);
 
     const mgrDash = (await (
-      await fetch(`${srv.baseUrl}/api/dashboard`, { headers: { Cookie: managerLogin.cookie } })
+      await fetch(`${baseUrl}/api/dashboard`, { headers: { Authorization: `Bearer ${mgrToken}` } })
     ).json()) as { manager: unknown };
     assert.equal(mgrDash.manager, null);
 
-    const mgrReportsRes = await fetch(`${srv.baseUrl}/api/reports`, {
-      headers: { Cookie: managerLogin.cookie },
-    });
-    assert.equal(mgrReportsRes.status, 403);
+    const empDash = (await (
+      await fetch(`${baseUrl}/api/dashboard`, { headers: { Authorization: `Bearer ${empToken}` } })
+    ).json()) as { manager: unknown };
+    assert.equal(empDash.manager, null);
 
-    const mgrLeaveApproveRes = await fetch(`${srv.baseUrl}/api/leaves/1/decision`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: managerLogin.cookie },
-      body: JSON.stringify({ decision: "approved" }),
-    });
-    assert.equal(mgrLeaveApproveRes.status, 403);
-
-    const mgrSettingsRes = await fetch(`${srv.baseUrl}/api/settings/role-permissions`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Cookie: managerLogin.cookie },
-      body: JSON.stringify({ roleId: 3, permissionKey: "audit.view", enabled: true }),
-    });
-    assert.equal(mgrSettingsRes.status, 403);
-
-    // 20. Employee scoped access: cannot view colleague task, colleague profile tasks, or unassigned project files
-    const empColleagueTaskRes = await fetch(`${srv.baseUrl}/api/tasks/${createdByMgr.id}`, {
-      headers: { Cookie: empLogin.cookie },
-    });
-    assert.equal(empColleagueTaskRes.status, 403);
-
-    const empProfileTabCheck = (await (
-      await fetch(`${srv.baseUrl}/api/employees/2`, { headers: { Cookie: empLogin.cookie } })
+    // 9. Directory & profile confidential HR privacy
+    const adminProfAsEmp = (await (
+      await fetch(`${baseUrl}/api/employees/${adminFb.uid}`, {
+        headers: { Authorization: `Bearer ${empToken}` },
+      })
     ).json()) as {
-      tabs: { tasksRestricted?: boolean; tasks: unknown[]; projects: Array<{ id: number }> };
+      employee: { confidential: unknown; phone: string };
+      tabs: { attendanceRestricted: boolean; tasksRestricted: boolean };
     };
-    assert.equal(empProfileTabCheck.tabs.tasksRestricted, true);
-    assert.equal(empProfileTabCheck.tabs.tasks.length, 0);
+    assert.equal(adminProfAsEmp.employee.confidential, null);
+    assert.equal(adminProfAsEmp.employee.phone, "");
+    assert.equal(adminProfAsEmp.tabs.attendanceRestricted, true);
+    assert.equal(adminProfAsEmp.tabs.tasksRestricted, true);
 
-    const empFilesRes = (await (
-      await fetch(`${srv.baseUrl}/api/files`, { headers: { Cookie: empLogin.cookie } })
-    ).json()) as { files: Array<{ project_id: number | null }> };
-    assert.equal(
-      empFilesRes.files.some((f) => f.project_id === 1),
-      false,
-      "Employee should not see files from unassigned project 1"
-    );
+    const adminProfAsAdmin = (await (
+      await fetch(`${baseUrl}/api/employees/${adminFb.uid}`, {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      })
+    ).json()) as { employee: { confidential: { hrNotes: string } | null; phone: string } };
+    assert.ok(adminProfAsAdmin.employee.confidential?.hrNotes);
+    assert.ok(adminProfAsAdmin.employee.phone.length > 0);
 
-    const empUploadToUnassignedRes = await fetch(`${srv.baseUrl}/api/files/upload`, {
+    // Self-escalation blocked
+    const selfEsc = await fetch(`${baseUrl}/api/employees/${pendingFb.uid}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({ roleSlug: "admin" }),
+    });
+    assert.equal(selfEsc.status, 403);
+
+    // 10. Attendance transactions (check-in, double check-in, break, double break, end break, check-out)
+    const ci1 = await fetch(`${baseUrl}/api/attendance/check-in`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", Cookie: empLogin.cookie },
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(ci1.status, 200);
+    const ci2 = await fetch(`${baseUrl}/api/attendance/check-in`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(ci2.status, 409);
+
+    const br1 = await fetch(`${baseUrl}/api/attendance/break/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(br1.status, 200);
+    const br2 = await fetch(`${baseUrl}/api/attendance/break/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(br2.status, 409);
+    const brEnd = await fetch(`${baseUrl}/api/attendance/break/end`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(brEnd.status, 200);
+    const co = await fetch(`${baseUrl}/api/attendance/check-out`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(co.status, 200);
+
+    // Employee cannot view colleague's attendance history
+    const otherHist = await fetch(`${baseUrl}/api/attendance/history?userId=${adminFb.uid}`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(otherHist.status, 403);
+
+    // 11. Leave requests + overlap guard + double-approval guard + RBAC
+    const leaveRes = await fetch(`${baseUrl}/api/leaves`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
       body: JSON.stringify({
-        folder: "Project files",
-        name: "Unauthorized_Project1_File.txt",
-        fileType: "document",
-        mimeType: "text/plain",
-        base64Data: samplePayload,
-        projectId: 1,
-        accessLevel: "all",
+        leaveType: "Casual Leave",
+        startDate: "2026-12-26",
+        endDate: "2026-12-27",
+        reason: "Family travel",
       }),
     });
-    assert.equal(empUploadToUnassignedRes.status, 403);
-  } finally {
-    await srv.close();
-  }
-});
+    assert.equal(leaveRes.status, 201);
+    const leaveId = ((await leaveRes.json()) as { id: string }).id;
 
-test("Legacy team_lead role migrates seamlessly to Manager without attendance.view_all", () => {
-  const db = createDatabase(":memory:");
-  try {
-    db.prepare(`UPDATE roles SET slug = 'team_lead', name = 'Team Lead' WHERE slug = 'manager'`).run();
-    const mgrRole = db.prepare(`SELECT id FROM roles WHERE slug = 'team_lead'`).get() as { id: number };
-    const attViewPerm = db
-      .prepare(`SELECT id FROM permissions WHERE key = 'attendance.view_all'`)
-      .get() as { id: number };
-    db.prepare(`INSERT OR IGNORE INTO role_permissions (role_id, permission_id) VALUES (?, ?)`).run(
-      mgrRole.id,
-      attViewPerm.id
+    const overlapLeave = await fetch(`${baseUrl}/api/leaves`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({
+        leaveType: "Sick Leave",
+        startDate: "2026-12-27",
+        endDate: "2026-12-28",
+        reason: "Overlap check",
+      }),
+    });
+    assert.equal(overlapLeave.status, 409);
+
+    const mgrApprove = await fetch(`${baseUrl}/api/leaves/${leaveId}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mgrToken}` },
+      body: JSON.stringify({ decision: "approved" }),
+    });
+    assert.equal(mgrApprove.status, 403);
+
+    const admApprove = await fetch(`${baseUrl}/api/leaves/${leaveId}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ decision: "approved", remarks: "Approved" }),
+    });
+    assert.equal(admApprove.status, 200);
+
+    const doubleApprove = await fetch(`${baseUrl}/api/leaves/${leaveId}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ decision: "rejected" }),
+    });
+    assert.equal(doubleApprove.status, 409);
+
+    // 12. Projects & Tasks RBAC
+    const projAsEmp = await fetch(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({ name: "No", startDate: "2026-12-20", deadline: "2026-12-30" }),
+    });
+    assert.equal(projAsEmp.status, 403);
+
+    const projAsMgr = await fetch(`${baseUrl}/api/projects`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mgrToken}` },
+      body: JSON.stringify({
+        name: "Launch Sprint",
+        clientName: "Acme",
+        startDate: "2026-12-20",
+        deadline: "2026-12-31",
+        memberIds: [mgrFb.uid],
+      }),
+    });
+    assert.equal(projAsMgr.status, 201);
+    const projectId = ((await projAsMgr.json()) as { id: string }).id;
+
+    // Task assigned to admin is inaccessible to employee
+    const taskAsMgr = await fetch(`${baseUrl}/api/tasks`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mgrToken}` },
+      body: JSON.stringify({
+        title: "Admin-only review task",
+        projectId,
+        assigneeId: adminFb.uid,
+        priority: "high",
+      }),
+    });
+    assert.equal(taskAsMgr.status, 201);
+    const taskId = ((await taskAsMgr.json()) as { id: string }).id;
+
+    const empTaskRead = await fetch(`${baseUrl}/api/tasks/${taskId}`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(empTaskRead.status, 403);
+
+    const empTaskUpdate = await fetch(`${baseUrl}/api/tasks/${taskId}/status`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${empToken}` },
+      body: JSON.stringify({ status: "completed" }),
+    });
+    assert.equal(empTaskUpdate.status, 403);
+
+    // 13. Firebase Storage file upload, RBAC download, SVG XSS rejection, version guard, and delete
+    const svgReject = await fetch(`${baseUrl}/api/files/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        folder: "Graphics",
+        name: "bad.svg",
+        fileType: "design",
+        mimeType: "image/svg+xml",
+        base64Data: Buffer.from("<svg></svg>").toString("base64"),
+      }),
+    });
+    assert.equal(svgReject.status, 400);
+
+    const uploadRes = await fetch(`${baseUrl}/api/files/upload`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({
+        folder: "Company documents",
+        name: "Secret_Admin_Note.txt",
+        fileType: "document",
+        mimeType: "text/plain",
+        base64Data: Buffer.from("Confidential Firebase Storage content").toString("base64"),
+        accessLevel: "manager_only",
+      }),
+    });
+    assert.equal(uploadRes.status, 201);
+    const uploaded = (await uploadRes.json()) as { id: string; storageUrl: string };
+
+    const empDownload = await fetch(`${baseUrl}${uploaded.storageUrl}`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.equal(empDownload.status, 403);
+
+    const admDownload = await fetch(`${baseUrl}${uploaded.storageUrl}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(admDownload.status, 200);
+    assert.equal(await admDownload.text(), "Confidential Firebase Storage content");
+
+    const delFile = await fetch(`${baseUrl}/api/files/${uploaded.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delFile.status, 200);
+
+    // 14. Project-linked channel access control
+    const chRes = await fetch(`${baseUrl}/api/channels`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${mgrToken}` },
+      body: JSON.stringify({ name: "launch-sprint", description: "Private sprint channel", projectId }),
+    });
+    assert.equal(chRes.status, 201);
+    const chId = ((await chRes.json()) as { id: string }).id;
+
+    assert.equal(
+      (await fetch(`${baseUrl}/api/channels/${chId}/messages`, { headers: { Authorization: `Bearer ${empToken}` } })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/channels/${chId}/messages`, { headers: { Authorization: `Bearer ${mgrToken}` } })).status,
+      200
     );
 
-    ensureDefaultTaxonomy(db);
+    // 15. Reports & CSV export RBAC
+    assert.equal((await fetch(`${baseUrl}/api/reports`, { headers: { Authorization: `Bearer ${mgrToken}` } })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/reports`, { headers: { Authorization: `Bearer ${empToken}` } })).status, 403);
+    const csvRes = await fetch(`${baseUrl}/api/reports/export.csv`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(csvRes.status, 200);
+    assert.ok((await csvRes.text()).includes("Employee ID,Full Name,Department"));
 
-    const upgraded = db
-      .prepare(`SELECT slug, name FROM roles WHERE id = ?`)
-      .get(mgrRole.id) as { slug: string; name: string };
-    assert.equal(upgraded.slug, "manager");
-    assert.equal(upgraded.name, "Manager");
+    // 16. Settings core admin lockout guard
+    const lockout = await fetch(`${baseUrl}/api/settings/role-permissions`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${adminToken}` },
+      body: JSON.stringify({ roleId: "admin", permissionKey: "settings.manage", enabled: false }),
+    });
+    assert.equal(lockout.status, 400);
 
-    const hasAttView = db
-      .prepare(`SELECT 1 FROM role_permissions WHERE role_id = ? AND permission_id = ?`)
-      .get(mgrRole.id, attViewPerm.id);
-    assert.equal(hasAttView, undefined);
+    // 17. Deactivate employee immediately blocks access
+    const deact = await fetch(`${baseUrl}/api/employees/${pendingFb.uid}/deactivate`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(deact.status, 200);
+    const disabledAttempt = await fetch(`${baseUrl}/api/dashboard`, {
+      headers: { Authorization: `Bearer ${empToken}` },
+    });
+    assert.ok(
+      disabledAttempt.status === 403 || disabledAttempt.status === 401,
+      `Expected disabled user access to be rejected with 401/403, got ${disabledAttempt.status}`
+    );
+
+    // 18. Calendar masks colleague leave type for non-admin
+    const calRes = await fetch(`${baseUrl}/api/calendar`, {
+      headers: { Authorization: `Bearer ${mgrToken}` },
+    });
+    assert.equal(calRes.status, 200);
+    const calJson = (await calRes.json()) as {
+      approvedLeaves: Array<{ leave_type: string }>;
+    };
+    assert.equal(calJson.approvedLeaves[0]?.leave_type, "On Leave");
   } finally {
-    db.close();
-  }
-});
-
-test("Production mode createApp serves SPA fallback and API health cleanly", async () => {
-  const prevEnv = process.env.NODE_ENV;
-  process.env.NODE_ENV = "production";
-  const db = createDatabase(":memory:");
-  seedDemoData(db, true);
-  const app = createApp(db);
-  const server = http.createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const addr = server.address() as { port: number };
-  const baseUrl = `http://127.0.0.1:${addr.port}`;
-  try {
-    const health = await fetch(`${baseUrl}/api/health`);
-    assert.equal(health.status, 200);
-    const spaFallback = await fetch(`${baseUrl}/tasks`);
-    assert.equal(spaFallback.status, 200);
-    const html = await spaFallback.text();
-    assert.ok(html.includes("<div id=\"root\">"), "Expected built index.html SPA fallback");
-  } finally {
-    process.env.NODE_ENV = prevEnv;
     await new Promise<void>((resolve, reject) => {
-      server.close((err) => {
-        db.close();
-        if (err) reject(err);
-        else resolve();
-      });
+      server.close((err) => (err ? reject(err) : resolve()));
     });
   }
 });

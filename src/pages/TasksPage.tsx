@@ -30,11 +30,11 @@ import { apiRequest, formatDateReadable } from "@/lib/api";
 import type { TaskStatus } from "@/types/portal";
 
 interface TaskItem {
-  id: number;
-  project_id: number | null;
+  id: string;
+  project_id: string | null;
   title: string;
   description: string;
-  assignee_id: number | null;
+  assignee_id: string | null;
   priority: "low" | "medium" | "high" | "urgent";
   status: TaskStatus;
   start_date: string | null;
@@ -54,7 +54,7 @@ interface TaskItem {
 }
 
 interface TaskComment {
-  id: number;
+  id: string;
   body: string;
   created_at: string;
   author_name: string;
@@ -80,8 +80,8 @@ export function TasksPage() {
   const { pushToast } = useToast();
 
   const [tasks, setTasks] = useState<TaskItem[]>([]);
-  const [projects, setProjects] = useState<Array<{ id: number; name: string }>>([]);
-  const [assignees, setAssignees] = useState<Array<{ id: number; full_name: string; designation: string }>>([]);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
+  const [assignees, setAssignees] = useState<Array<{ id: string; full_name: string; designation: string }>>([]);
   const [canManageAll, setCanManageAll] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -93,7 +93,7 @@ export function TasksPage() {
   const overdueOnly = searchParams.get("filter") === "overdue";
 
   // Drag & drop state
-  const [draggingId, setDraggingId] = useState<number | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverCol, setDragOverCol] = useState<TaskStatus | null>(null);
 
   // Task Detail Drawer
@@ -123,8 +123,8 @@ export function TasksPage() {
     try {
       const res = await apiRequest<{
         tasks: TaskItem[];
-        projects: Array<{ id: number; name: string }>;
-        assignees: Array<{ id: number; full_name: string; designation: string }>;
+        projects: Array<{ id: string; name: string }>;
+        assignees: Array<{ id: string; full_name: string; designation: string }>;
         canManageAll: boolean;
       }>("/api/tasks");
       setTasks(res.tasks);
@@ -156,7 +156,7 @@ export function TasksPage() {
     }
   };
 
-  const updateTaskStatus = async (taskId: number, nextStatus: TaskStatus) => {
+  const updateTaskStatus = async (taskId: string, nextStatus: TaskStatus) => {
     const previous = tasks;
     setTasks((prev) =>
       prev.map((t) => (t.id === taskId ? { ...t, status: nextStatus } : t))
@@ -190,10 +190,11 @@ export function TasksPage() {
   const handleDropOnColumn = (e: DragEvent<HTMLDivElement>, targetStatus: TaskStatus) => {
     e.preventDefault();
     const idStr = e.dataTransfer.getData("text/plain");
-    const taskId = Number(idStr || draggingId);
+    const taskId = idStr || draggingId;
     setDragOverCol(null);
     setDraggingId(null);
 
+    if (!taskId) return;
     const task = tasks.find((t) => t.id === taskId);
     if (!task || task.status === targetStatus) return;
     void updateTaskStatus(taskId, targetStatus);
@@ -227,8 +228,8 @@ export function TasksPage() {
         body: JSON.stringify({
           title: newTask.title,
           description: newTask.description,
-          projectId: newTask.projectId ? Number(newTask.projectId) : null,
-          assigneeId: newTask.assigneeId ? Number(newTask.assigneeId) : null,
+          projectId: newTask.projectId || null,
+          assigneeId: newTask.assigneeId || null,
           priority: newTask.priority,
           dueDate: newTask.dueDate || null,
           aspectRatio: newTask.aspectRatio,

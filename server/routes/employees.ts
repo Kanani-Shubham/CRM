@@ -1,40 +1,71 @@
-import type { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { hashPassword, requireAuth, requirePermission } from "../auth.js";
-import { logAudit } from "../db.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import { COLLECTIONS, getDocsByIds, nextEmployeeCode, serverTimestamp, toIsoOrNull, toIsoString } from "../firebase/firestore.js";
+import { sendBusinessEmail } from "../firebase/mail.js";
+import { createNotification } from "../firebase/notifications.js";
+import {
+  buildAvatarStoragePath,
+  deleteObjectQuietly,
+  MAX_AVATAR_BYTES,
+  uploadBufferToStorage,
+} from "../firebase/storage.js";
+import { requireAuth, requirePermission, type RoleSlug } from "../middleware/firebaseAuth.js";
 
 const createEmployeeSchema = z.object({
   email: z.string().email(),
-  password: z.string().min(8),
+  password: z.string().min(8).optional(),
   roleSlug: z.enum(["admin", "manager", "employee"]).default("employee"),
   employeeCode: z.string().min(2).max(20).optional(),
   fullName: z.string().min(2).max(120),
   designation: z.string().min(2).max(120),
-  departmentId: z.number().int().positive().nullable().optional(),
-  reportingManagerId: z.number().int().positive().nullable().optional(),
+  departmentId: z.string().min(1).nullable().optional(),
+  reportingManagerId: z.string().min(1).nullable().optional(),
   joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   phone: z.string().max(40).optional().default(""),
   personalEmail: z.string().max(120).optional().default(""),
   emergencyContact: z.string().max(160).optional().default(""),
   address: z.string().max(240).optional().default(""),
+  dateOfBirth: z.string().max(20).optional().default(""),
   skills: z.array(z.string().min(1).max(40)).optional().default([]),
   bio: z.string().max(600).optional().default(""),
   employmentStatus: z.enum(["active", "on_leave", "inactive"]).optional().default("active"),
   hrNotes: z.string().max(1000).optional().default(""),
 });
 
+const approveEmployeeSchema = z.object({
+  roleSlug: z.enum(["admin", "manager", "employee"]).default("employee"),
+  departmentId: z.string().min(1).nullable().optional(),
+  designation: z.string().min(2).max(120).optional(),
+  employeeCode: z.string().min(2).max(20).optional(),
+  managerId: z.string().min(1).nullable().optional(),
+  joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+const invitationSchema = z.object({
+  email: z.string().email(),
+  fullName: z.string().min(2).max(120),
+  designation: z.string().min(2).max(120),
+  departmentId: z.string().min(1).nullable().optional(),
+  roleSlug: z.enum(["admin", "manager", "employee"]).default("employee"),
+  employeeCode: z.string().min(2).max(20).optional(),
+  joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
 const adminUpdateSchema = z.object({
   fullName: z.string().min(2).max(120).optional(),
   designation: z.string().min(2).max(120).optional(),
-  departmentId: z.number().int().positive().nullable().optional(),
+  departmentId: z.string().min(1).nullable().optional(),
   roleSlug: z.enum(["admin", "manager", "employee"]).optional(),
-  reportingManagerId: z.number().int().positive().nullable().optional(),
+  reportingManagerId: z.string().min(1).nullable().optional(),
   joiningDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   phone: z.string().max(40).optional(),
   personalEmail: z.string().max(120).optional(),
   emergencyContact: z.string().max(160).optional(),
   address: z.string().max(240).optional(),
+  dateOfBirth: z.string().max(20).optional(),
   skills: z.array(z.string().min(1).max(40)).optional(),
   bio: z.string().max(600).optional(),
   avatarUrl: z.string().max(500).optional(),
@@ -47,413 +78,788 @@ const selfUpdateSchema = z.object({
   personalEmail: z.string().max(120).optional(),
   emergencyContact: z.string().max(160).optional(),
   address: z.string().max(240).optional(),
+  dateOfBirth: z.string().max(20).optional(),
   skills: z.array(z.string().min(1).max(40)).optional(),
   bio: z.string().max(600).optional(),
-  avatarUrl: z.string().max(500).optional(),
 });
 
-function parseSkills(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
-  }
+const avatarUploadSchema = z.object({
+  fileName: z.string().min(1).max(120),
+  mimeType: z.enum(["image/jpeg", "image/png", "image/webp", "image/gif"]),
+  base64Data: z.string().min(4),
+});
+
+async function countOtherActiveAdmins(services: FirebaseAdminServices, excludeUid: string): Promise<number> {
+  const snap = await services.db
+    .collection(COLLECTIONS.users)
+    .where("roleSlug", "==", "admin")
+    .where("accountStatus", "==", "approved")
+    .get();
+  return snap.docs.filter((d) => d.id !== excludeUid).length;
 }
 
-export function createEmployeesRouter(db: DatabaseSync): Router {
+export function createEmployeesRouter(services: FirebaseAdminServices): Router {
   const router = Router();
+  const { db, auth, storage, storageBucket } = services;
+
+  // Pending / Rejected access requests (Admin only)
+  router.get("/pending", requirePermission("employees.manage"), async (_req, res) => {
+    const snap = await db
+      .collection(COLLECTIONS.users)
+      .where("accountStatus", "in", ["pending", "rejected"])
+      .get();
+    const uids = snap.docs.map((d) => d.id);
+    const profiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, uids);
+
+    const requests = snap.docs
+      .map((doc) => {
+        const u = doc.data() || {};
+        const p = profiles.get(doc.id) || {};
+        return {
+          id: doc.id,
+          email: String(u.email || ""),
+          fullName: String(p.fullName || u.displayName || ""),
+          photoURL: String(u.photoURL || p.avatarUrl || ""),
+          emailVerified: Boolean(u.emailVerified),
+          accountStatus: String(u.accountStatus || "pending"),
+          authProviders: Array.isArray(u.authProviders) ? u.authProviders.map(String) : [],
+          createdAt: toIsoString(u.createdAt),
+        };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({ requests });
+  });
+
+  // Invitations management (Admin only)
+  router.get("/invitations", requirePermission("employees.manage"), async (_req, res) => {
+    const snap = await db.collection(COLLECTIONS.invitations).orderBy("createdAt", "desc").limit(100).get();
+    const deptsSnap = await db.collection(COLLECTIONS.departments).get();
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "")]));
+
+    const invitations = snap.docs.map((d) => {
+      const inv = d.data() || {};
+      const deptId = inv.departmentId ? String(inv.departmentId) : null;
+      return {
+        id: d.id,
+        email: String(inv.email || ""),
+        fullName: String(inv.fullName || ""),
+        designation: String(inv.designation || ""),
+        departmentId: deptId,
+        departmentName: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+        roleSlug: String(inv.roleSlug || "employee"),
+        employeeCode: String(inv.employeeCode || ""),
+        status: String(inv.status || "pending"),
+        createdAt: toIsoString(inv.createdAt),
+        expiresAt: toIsoOrNull(inv.expiresAt),
+      };
+    });
+
+    res.json({ invitations });
+  });
+
+  router.post("/invitations", requirePermission("employees.manage"), async (req, res) => {
+    const parsed = invitationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid invitation details." });
+      return;
+    }
+
+    const d = parsed.data;
+    const email = d.email.trim().toLowerCase();
+
+    const [existingUser, existingInvite] = await Promise.all([
+      db.collection(COLLECTIONS.users).where("email", "==", email).limit(1).get(),
+      db.collection(COLLECTIONS.invitations).where("email", "==", email).where("status", "==", "pending").limit(1).get(),
+    ]);
+
+    if (!existingUser.empty) {
+      res.status(409).json({ error: "A user with this email already has a portal profile." });
+      return;
+    }
+    if (!existingInvite.empty) {
+      res.status(409).json({ error: "A pending invitation already exists for this email." });
+      return;
+    }
+
+    const employeeCode = d.employeeCode?.trim().toUpperCase() || (await nextEmployeeCode(db));
+    const expiresAt = new Date(Date.now() + 14 * 24 * 60 * 60 * 1000);
+
+    const ref = await db.collection(COLLECTIONS.invitations).add({
+      email,
+      fullName: d.fullName.trim(),
+      designation: d.designation.trim(),
+      departmentId: d.departmentId ?? null,
+      roleSlug: d.roleSlug,
+      employeeCode,
+      joiningDate: d.joiningDate || new Date().toISOString().slice(0, 10),
+      status: "pending",
+      invitedBy: req.user!.uid,
+      expiresAt,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const mailRes = await sendBusinessEmail(db, {
+      to: email,
+      subject: "Invitation to Grow Socialee Office Portal",
+      text:
+        `Hi ${d.fullName.trim()},\n\n` +
+        `You have been invited to join the Grow Socialee Office Management Portal as ${d.designation.trim()}.\n` +
+        `Register using this email address (${email}) or Continue with Google at ${process.env.APP_URL || "http://localhost:5173"}/login.\n` +
+        `Once your email is verified, your profile will be activated automatically.`,
+      eventType: "invitation",
+      idempotencyKey: `invite:${ref.id}`,
+    });
+
+    await logAudit(db, req.user!.uid, "invitation.created", "invitation", ref.id, {
+      email,
+      roleSlug: d.roleSlug,
+      employeeCode,
+      emailStatus: mailRes.status,
+    });
+
+    res.status(201).json({
+      id: ref.id,
+      employeeCode,
+      emailStatus: mailRes.status,
+      emailMessage:
+        mailRes.status === "sent"
+          ? "Invitation email delivered via SMTP."
+          : mailRes.reason || "Invitation saved. Configure SMTP to send automatic emails.",
+    });
+  });
+
+  router.delete("/invitations/:id", requirePermission("employees.manage"), async (req, res) => {
+    const id = String(req.params.id);
+    const ref = db.collection(COLLECTIONS.invitations).doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Invitation not found." });
+      return;
+    }
+    await ref.update({ status: "revoked", updatedAt: serverTimestamp() });
+    await logAudit(db, req.user!.uid, "invitation.revoked", "invitation", id);
+    res.json({ ok: true });
+  });
 
   // Directory listing
-  router.get("/", requirePermission("employees.view_directory"), (req, res) => {
+  router.get("/", requirePermission("employees.view_directory"), async (req, res) => {
     const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
-    const departmentId = req.query.departmentId ? Number(req.query.departmentId) : null;
+    const departmentId = typeof req.query.departmentId === "string" ? req.query.departmentId.trim() : "";
     const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
 
     const canSeeConfidential = req.user!.permissions.has("employees.view_confidential");
     const canManage = req.user!.permissions.has("employees.manage");
 
-    const rows = db
-      .prepare(
-        `SELECT u.id, u.email, u.is_active, u.is_demo,
-                r.slug as role_slug, r.name as role_name,
-                ep.employee_code, ep.full_name, ep.designation,
-                ep.department_id, COALESCE(d.name, 'Unassigned') as department_name,
-                ep.joining_date, ep.work_email, ep.phone, ep.skills_json,
-                ep.avatar_url, ep.employment_status,
-                mgr.full_name as reporting_manager_name
-         FROM users u
-         JOIN roles r ON r.id = u.role_id
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         LEFT JOIN employee_profiles mgr ON mgr.user_id = ep.reporting_manager_id
-         ORDER BY ep.employee_code ASC`
-      )
-      .all() as Array<{
-      id: number;
-      email: string;
-      is_active: number;
-      is_demo: number;
-      role_slug: string;
-      role_name: string;
-      employee_code: string;
-      full_name: string;
-      designation: string;
-      department_id: number | null;
-      department_name: string;
-      joining_date: string;
-      work_email: string;
-      phone: string;
-      skills_json: string;
-      avatar_url: string;
-      employment_status: string;
-      reporting_manager_name: string | null;
-    }>;
+    const [usersSnap, deptsSnap, rolesSnap] = await Promise.all([
+      canManage
+        ? db.collection(COLLECTIONS.users).where("accountStatus", "in", ["approved", "disabled"]).get()
+        : db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get(),
+      db.collection(COLLECTIONS.departments).get(),
+      db.collection(COLLECTIONS.roles).get(),
+    ]);
 
-    const filtered = rows.filter((row) => {
-      // Non-admins only see active employees in the directory (not deactivated accounts)
-      if (!canManage && row.is_active !== 1) return false;
-      if (departmentId && row.department_id !== departmentId) return false;
-      if (status && status !== "all" && row.employment_status !== status) return false;
-      if (q) {
-        const skills = parseSkills(row.skills_json).join(" ").toLowerCase();
-        const hay = `${row.full_name} ${row.designation} ${row.department_name} ${row.employee_code} ${row.work_email} ${skills}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+    const roleNames = new Map(rolesSnap.docs.map((r) => [r.id, String(r.data()?.name || r.id)]));
 
-    const employees = filtered.map((row) => {
-      const isSelf = row.id === req.user!.id;
-      return {
-        id: row.id,
-        employeeCode: row.employee_code,
-        fullName: row.full_name,
-        designation: row.designation,
-        departmentId: row.department_id,
-        departmentName: row.department_name,
-        roleSlug: row.role_slug,
-        roleName: row.role_name,
-        joiningDate: row.joining_date,
-        workEmail: row.work_email,
-        // Phone number respects permissions: visible to Admin/Manager, self, or general work contact
-        phone: canSeeConfidential || isSelf ? row.phone : "",
-        phoneRestricted: !canSeeConfidential && !isSelf,
-        skills: parseSkills(row.skills_json),
-        avatarUrl: row.avatar_url,
-        employmentStatus: row.employment_status,
-        isActive: row.is_active === 1,
-        isDemo: row.is_demo === 1,
-        reportingManagerName: row.reporting_manager_name,
-      };
-    });
+    const uids = usersSnap.docs.map((d) => d.id);
+    const profiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, uids);
+
+    const managerIds = Array.from(profiles.values())
+      .map((p) => (p.managerId ? String(p.managerId) : ""))
+      .filter(Boolean);
+    const managerProfiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, managerIds);
+
+    const employees = usersSnap.docs
+      .map((uDoc) => {
+        const u = uDoc.data() || {};
+        const p = profiles.get(uDoc.id) || {};
+        const deptId = p.departmentId ? String(p.departmentId) : null;
+        const roleSlug = String(u.roleSlug || "employee") as RoleSlug;
+        const mgrId = p.managerId ? String(p.managerId) : "";
+        const mgr = mgrId ? managerProfiles.get(mgrId) : undefined;
+        const isSelf = uDoc.id === req.user!.uid;
+        const skills = Array.isArray(p.skills) ? p.skills.map(String) : [];
+
+        return {
+          id: uDoc.id,
+          employeeCode: String(p.employeeCode || ""),
+          fullName: String(p.fullName || u.displayName || u.email || ""),
+          designation: String(p.designation || ""),
+          departmentId: deptId,
+          departmentName: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+          roleSlug,
+          roleName: roleNames.get(roleSlug) || roleSlug,
+          joiningDate: String(p.joiningDate || ""),
+          workEmail: String(p.workEmail || u.email || ""),
+          phone: canSeeConfidential || isSelf ? String(p.phone || "") : "",
+          phoneRestricted: !canSeeConfidential && !isSelf,
+          skills,
+          avatarUrl: String(p.avatarUrl || u.photoURL || ""),
+          employmentStatus: String(p.employmentStatus || "active"),
+          accountStatus: String(u.accountStatus || "approved"),
+          isActive: u.accountStatus === "approved",
+          reportingManagerName: mgr ? String(mgr.fullName || "") : null,
+        };
+      })
+      .filter((emp) => {
+        if (!canManage && !emp.isActive) return false;
+        if (departmentId && emp.departmentId !== departmentId) return false;
+        if (status && status !== "all" && emp.employmentStatus !== status) return false;
+        if (q) {
+          const hay = `${emp.fullName} ${emp.designation} ${emp.departmentName} ${emp.employeeCode} ${emp.workEmail} ${emp.skills.join(" ")}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => a.employeeCode.localeCompare(b.employeeCode) || a.fullName.localeCompare(b.fullName));
 
     res.json({ employees });
   });
 
-  // Single Employee Profile
-  router.get("/:id", requirePermission("employees.view_directory"), (req, res) => {
-    const targetId = Number(req.params.id);
-    if (!Number.isInteger(targetId) || targetId <= 0) {
-      res.status(400).json({ error: "Invalid employee ID" });
+  // Protected avatar binary proxy route (works in both emulator and production without exposing public buckets)
+  router.get("/:id/avatar", requireAuth, async (req, res) => {
+    const targetId = String(req.params.id);
+    const profileSnap = await db.collection(COLLECTIONS.employeeProfiles).doc(targetId).get();
+    const storagePath = String(profileSnap.data()?.avatarStoragePath || "");
+    if (!storagePath) {
+      res.status(404).json({ error: "Avatar not found" });
+      return;
+    }
+    try {
+      const bucket = storage.bucket(storageBucket);
+      const file = bucket.file(storagePath);
+      const [exists] = await file.exists();
+      if (!exists) {
+        res.status(404).json({ error: "Avatar missing from storage" });
+        return;
+      }
+      const [meta] = await file.getMetadata();
+      const [buf] = await file.download();
+      res.setHeader("Content-Type", String(meta.contentType || "image/jpeg"));
+      res.setHeader("Cache-Control", "private, max-age=300");
+      res.send(buf);
+    } catch {
+      res.status(404).json({ error: "Avatar unavailable" });
+    }
+  });
+
+  // Upload profile avatar to Firebase Storage
+  router.post("/:id/avatar", requireAuth, async (req, res) => {
+    const targetId = String(req.params.id);
+    const isSelf = req.user!.uid === targetId;
+    const canManage = req.user!.permissions.has("employees.manage");
+    if (!isSelf && !canManage) {
+      res.status(403).json({ error: "Permission denied." });
       return;
     }
 
-    const row = db
-      .prepare(
-        `SELECT u.id, u.email, u.is_active, u.is_demo,
-                r.slug as role_slug, r.name as role_name,
-                ep.id as profile_id, ep.employee_code, ep.full_name, ep.designation,
-                ep.department_id, COALESCE(d.name, 'Unassigned') as department_name,
-                ep.reporting_manager_id, mgr.full_name as reporting_manager_name,
-                ep.joining_date, ep.work_email, ep.phone, ep.personal_email,
-                ep.emergency_contact, ep.address, ep.skills_json, ep.avatar_url,
-                ep.bio, ep.employment_status, ep.hr_notes
-         FROM users u
-         JOIN roles r ON r.id = u.role_id
-         JOIN employee_profiles ep ON ep.user_id = u.id
-         LEFT JOIN departments d ON d.id = ep.department_id
-         LEFT JOIN employee_profiles mgr ON mgr.user_id = ep.reporting_manager_id
-         WHERE u.id = ?`
-      )
-      .get(targetId) as
-      | {
-          id: number;
-          email: string;
-          is_active: number;
-          is_demo: number;
-          role_slug: string;
-          role_name: string;
-          profile_id: number;
-          employee_code: string;
-          full_name: string;
-          designation: string;
-          department_id: number | null;
-          department_name: string;
-          reporting_manager_id: number | null;
-          reporting_manager_name: string | null;
-          joining_date: string;
-          work_email: string;
-          phone: string;
-          personal_email: string;
-          emergency_contact: string;
-          address: string;
-          skills_json: string;
-          avatar_url: string;
-          bio: string;
-          employment_status: string;
-          hr_notes: string;
-        }
-      | undefined;
+    const parsed = avatarUploadSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Please upload a valid JPEG, PNG, WebP, or GIF image." });
+      return;
+    }
 
-    if (!row) {
+    const cleanBase64 = parsed.data.base64Data.includes(",")
+      ? parsed.data.base64Data.split(",")[1]!
+      : parsed.data.base64Data;
+    const buffer = Buffer.from(cleanBase64, "base64");
+    if (buffer.length === 0 || buffer.length > MAX_AVATAR_BYTES) {
+      res.status(400).json({ error: "Avatar image must be between 1 byte and 5 MB." });
+      return;
+    }
+
+    const fileId = crypto.randomUUID();
+    const storagePath = buildAvatarStoragePath(targetId, fileId, parsed.data.fileName);
+
+    const prevSnap = await db.collection(COLLECTIONS.employeeProfiles).doc(targetId).get();
+    if (!prevSnap.exists) {
+      res.status(404).json({ error: "Employee profile not found." });
+      return;
+    }
+    const prevStoragePath = String(prevSnap.data()?.avatarStoragePath || "");
+
+    await uploadBufferToStorage(storage, storageBucket, storagePath, buffer, parsed.data.mimeType, {
+      ownerUid: targetId,
+      uploadedBy: req.user!.uid,
+    });
+
+    const avatarUrl = `/api/employees/${targetId}/avatar?v=${Date.now()}`;
+    try {
+      const batch = db.batch();
+      batch.set(db.collection(COLLECTIONS.uploads).doc(fileId), {
+        ownerUserId: targetId,
+        purpose: "avatar",
+        fileName: parsed.data.fileName,
+        storagePath,
+        contentType: parsed.data.mimeType,
+        size: buffer.length,
+        uploadedBy: req.user!.uid,
+        uploadedAt: serverTimestamp(),
+      });
+      batch.update(db.collection(COLLECTIONS.employeeProfiles).doc(targetId), {
+        avatarUrl,
+        avatarStoragePath: storagePath,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(db.collection(COLLECTIONS.users).doc(targetId), {
+        photoURL: avatarUrl,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+    } catch (err) {
+      await deleteObjectQuietly(storage, storageBucket, storagePath);
+      throw err;
+    }
+
+    if (prevStoragePath && prevStoragePath !== storagePath) {
+      await deleteObjectQuietly(storage, storageBucket, prevStoragePath);
+    }
+
+    await logAudit(db, req.user!.uid, "employee.avatar_updated", "user", targetId);
+    res.json({ ok: true, avatarUrl });
+  });
+
+  // Single Employee Profile
+  router.get("/:id", requirePermission("employees.view_directory"), async (req, res) => {
+    const targetId = String(req.params.id);
+    const [userSnap, profileSnap] = await Promise.all([
+      db.collection(COLLECTIONS.users).doc(targetId).get(),
+      db.collection(COLLECTIONS.employeeProfiles).doc(targetId).get(),
+    ]);
+
+    if (!userSnap.exists || !profileSnap.exists) {
       res.status(404).json({ error: "Employee not found" });
       return;
     }
 
-    const isSelf = req.user!.id === targetId;
+    const u = userSnap.data() || {};
+    const p = profileSnap.data() || {};
+    const isSelf = req.user!.uid === targetId;
     const canSeeConfidential = req.user!.permissions.has("employees.view_confidential");
     const canSeeAttendance = isSelf || req.user!.permissions.has("attendance.view_all");
     const canManage = req.user!.permissions.has("employees.manage");
     const canSeeTasks = isSelf || req.user!.permissions.has("tasks.manage_all");
     const canManageProjects = req.user!.permissions.has("projects.manage");
 
-    if (!canManage && row.is_active !== 1 && !isSelf) {
+    if (!canManage && u.accountStatus !== "approved" && !isSelf) {
       res.status(404).json({ error: "Employee not found" });
       return;
     }
 
-    // Tabs data (permission-scoped)
+    const roleSlug = String(u.roleSlug || "employee") as RoleSlug;
+    const deptId = p.departmentId ? String(p.departmentId) : null;
+    const mgrId = p.managerId ? String(p.managerId) : null;
+
+    const [roleSnap, deptSnap, mgrSnap] = await Promise.all([
+      db.collection(COLLECTIONS.roles).doc(roleSlug).get(),
+      deptId ? db.collection(COLLECTIONS.departments).doc(deptId).get() : Promise.resolve(null),
+      mgrId ? db.collection(COLLECTIONS.employeeProfiles).doc(mgrId).get() : Promise.resolve(null),
+    ]);
+
     const attendance = canSeeAttendance
-      ? db
-          .prepare(
-            `SELECT id, work_date, check_in_at, check_out_at, status, late_minutes, total_minutes, note
-             FROM attendance_records
-             WHERE user_id = ?
-             ORDER BY work_date DESC
-             LIMIT 14`
-          )
-          .all(targetId)
+      ? (
+          await db
+            .collection(COLLECTIONS.attendanceRecords)
+            .where("userId", "==", targetId)
+            .get()
+        ).docs
+          .map((d) => {
+            const a = d.data() || {};
+            return {
+              id: d.id,
+              work_date: String(a.workDate || ""),
+              check_in_at: toIsoOrNull(a.checkInAt),
+              check_out_at: toIsoOrNull(a.checkOutAt),
+              status: String(a.status || ""),
+              late_minutes: Number(a.lateMinutes || 0),
+              total_minutes: Number(a.totalMinutes || 0),
+              note: String(a.note || ""),
+            };
+          })
+          .sort((a, b) => b.work_date.localeCompare(a.work_date))
+          .slice(0, 14)
       : null;
 
-    const tasks = canSeeTasks
-      ? db
-          .prepare(
-            `SELECT t.id, t.title, t.priority, t.status, t.due_date, p.name as project_name
-             FROM tasks t
-             LEFT JOIN projects p ON p.id = t.project_id
-             WHERE t.assignee_id = ?
-             ORDER BY CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END, t.due_date ASC`
-          )
-          .all(targetId)
-      : [];
-
-    const allTargetProjects = db
-      .prepare(
-        `SELECT p.id, p.name, p.client_name, p.status, p.deadline, pm.role_in_project,
-                COUNT(t.id) as total_tasks,
-                SUM(CASE WHEN t.status = 'completed' THEN 1 ELSE 0 END) as completed_tasks
-         FROM projects p
-         JOIN project_members pm ON pm.project_id = p.id
-         LEFT JOIN tasks t ON t.project_id = p.id
-         WHERE pm.user_id = ?
-         GROUP BY p.id`
-      )
-      .all(targetId) as Array<{
-      id: number;
-      name: string;
-      client_name: string;
-      status: string;
-      deadline: string;
-      role_in_project: string;
-      total_tasks: number;
-      completed_tasks: number;
-    }>;
-
-    let projects = allTargetProjects;
-    if (!isSelf && !canManageProjects) {
-      const viewerProjectIds = new Set(
-        (
-          db
-            .prepare(
-              `SELECT project_id FROM project_members WHERE user_id = ?
-               UNION SELECT id as project_id FROM projects WHERE manager_id = ?`
-            )
-            .all(req.user!.id, req.user!.id) as Array<{ project_id: number }>
-        ).map((r) => r.project_id)
-      );
-      projects = allTargetProjects.filter((p) => viewerProjectIds.has(p.id));
+    let tasks: Array<Record<string, unknown>> = [];
+    if (canSeeTasks) {
+      const tSnap = await db.collection(COLLECTIONS.tasks).where("assigneeId", "==", targetId).get();
+      const projIds = tSnap.docs.map((d) => String(d.data()?.projectId || "")).filter(Boolean);
+      const pMap = await getDocsByIds(db, COLLECTIONS.projects, projIds);
+      tasks = tSnap.docs
+        .map((d) => {
+          const t = d.data() || {};
+          const pid = t.projectId ? String(t.projectId) : "";
+          return {
+            id: d.id,
+            title: String(t.title || ""),
+            priority: String(t.priority || "medium"),
+            status: String(t.status || "todo"),
+            due_date: t.dueDate ? String(t.dueDate) : null,
+            project_name: pid && pMap.has(pid) ? String(pMap.get(pid)?.name || "") : null,
+          };
+        })
+        .sort((a, b) => {
+          const ac = a.status === "completed" ? 1 : 0;
+          const bc = b.status === "completed" ? 1 : 0;
+          if (ac !== bc) return ac - bc;
+          return String(a.due_date || "9999").localeCompare(String(b.due_date || "9999"));
+        });
     }
 
-    const documents = db
-      .prepare(
-        `SELECT id, title, category, description, access_level, version, created_at
-         FROM hr_documents
-         WHERE access_level = 'all'
-            OR (? = 1 AND access_level = 'manager_only')
-            OR (access_level = 'owner_only' AND owner_user_id = ?)
-         ORDER BY created_at DESC`
-      )
-      .all(canSeeConfidential ? 1 : 0, targetId);
+    const memberSnap = await db.collection(COLLECTIONS.projectMembers).where("userId", "==", targetId).get();
+    const memberRoleByProject = new Map(
+      memberSnap.docs.map((d) => [String(d.data()?.projectId || ""), String(d.data()?.roleInProject || "contributor")])
+    );
+    const targetProjectIds = Array.from(memberRoleByProject.keys()).filter(Boolean);
+    let visibleProjectIds = targetProjectIds;
+    if (!isSelf && !canManageProjects) {
+      const viewerMemSnap = await db
+        .collection(COLLECTIONS.projectMembers)
+        .where("userId", "==", req.user!.uid)
+        .get();
+      const viewerMgrSnap = await db
+        .collection(COLLECTIONS.projects)
+        .where("managerId", "==", req.user!.uid)
+        .get();
+      const viewerSet = new Set([
+        ...viewerMemSnap.docs.map((d) => String(d.data()?.projectId || "")),
+        ...viewerMgrSnap.docs.map((d) => d.id),
+      ]);
+      visibleProjectIds = targetProjectIds.filter((pid) => viewerSet.has(pid));
+    }
+
+    const projDocsMap = await getDocsByIds(db, COLLECTIONS.projects, visibleProjectIds);
+    const projects = await Promise.all(
+      visibleProjectIds.map(async (pid) => {
+        const proj = projDocsMap.get(pid);
+        if (!proj) return null;
+        const pTasksSnap = await db
+          .collection(COLLECTIONS.tasks)
+          .where("projectId", "==", pid)
+          .select("status")
+          .get();
+        const total = pTasksSnap.size;
+        const completed = pTasksSnap.docs.filter((d) => d.data()?.status === "completed").length;
+        return {
+          id: pid,
+          name: String(proj.name || ""),
+          client_name: String(proj.clientName || ""),
+          status: String(proj.status || "active"),
+          deadline: String(proj.deadline || ""),
+          role_in_project: memberRoleByProject.get(pid) || "contributor",
+          total_tasks: total,
+          completed_tasks: completed,
+          progressPercent: total > 0 ? Math.round((completed / total) * 100) : 0,
+        };
+      })
+    );
+
+    const docsSnap = await db.collection(COLLECTIONS.hrDocuments).orderBy("createdAt", "desc").get();
+    const documents = docsSnap.docs
+      .filter((d) => {
+        const data = d.data() || {};
+        if (data.accessLevel === "all") return true;
+        if (canSeeConfidential && data.accessLevel === "manager_only") return true;
+        if (data.accessLevel === "owner_only" && data.ownerUserId === targetId) return true;
+        return false;
+      })
+      .map((d) => {
+        const data = d.data() || {};
+        return {
+          id: d.id,
+          title: String(data.title || ""),
+          category: String(data.category || ""),
+          description: String(data.description || ""),
+          access_level: String(data.accessLevel || "all"),
+          version: String(data.version || "1.0"),
+          created_at: toIsoString(data.createdAt),
+        };
+      });
 
     res.json({
       employee: {
-        id: row.id,
-        employeeCode: row.employee_code,
-        fullName: row.full_name,
-        designation: row.designation,
-        departmentId: row.department_id,
-        departmentName: row.department_name,
-        roleSlug: row.role_slug,
-        roleName: row.role_name,
-        reportingManagerId: row.reporting_manager_id,
-        reportingManagerName: row.reporting_manager_name,
-        joiningDate: row.joining_date,
-        workEmail: row.work_email,
-        phone: canSeeConfidential || isSelf ? row.phone : "",
-        skills: parseSkills(row.skills_json),
-        avatarUrl: row.avatar_url,
-        bio: row.bio,
-        employmentStatus: row.employment_status,
-        isActive: row.is_active === 1,
-        isDemo: row.is_demo === 1,
-        // Confidential fields strictly scoped
-        confidential: canSeeConfidential || isSelf
-          ? {
-              personalEmail: row.personal_email,
-              emergencyContact: row.emergency_contact,
-              address: row.address,
-              hrNotes: canSeeConfidential ? row.hr_notes : null,
-            }
-          : null,
+        id: targetId,
+        employeeCode: String(p.employeeCode || ""),
+        fullName: String(p.fullName || u.displayName || u.email || ""),
+        designation: String(p.designation || ""),
+        departmentId: deptId,
+        departmentName: deptSnap?.exists ? String(deptSnap.data()?.name || "Unassigned") : "Unassigned",
+        roleSlug,
+        roleName: roleSnap.exists ? String(roleSnap.data()?.name || roleSlug) : roleSlug,
+        reportingManagerId: mgrId,
+        reportingManagerName: mgrSnap?.exists ? String(mgrSnap.data()?.fullName || "") : null,
+        joiningDate: String(p.joiningDate || ""),
+        workEmail: String(p.workEmail || u.email || ""),
+        phone: canSeeConfidential || isSelf ? String(p.phone || "") : "",
+        skills: Array.isArray(p.skills) ? p.skills.map(String) : [],
+        avatarUrl: String(p.avatarUrl || u.photoURL || ""),
+        bio: String(p.bio || ""),
+        employmentStatus: String(p.employmentStatus || "active"),
+        accountStatus: String(u.accountStatus || "approved"),
+        isActive: u.accountStatus === "approved",
+        confidential:
+          canSeeConfidential || isSelf
+            ? {
+                personalEmail: String(p.personalEmail || ""),
+                emergencyContact: String(p.emergencyContact || ""),
+                address: String(p.address || ""),
+                dateOfBirth: String(p.dateOfBirth || ""),
+                hrNotes: canSeeConfidential ? String(p.hrNotes || "") : null,
+              }
+            : null,
       },
       tabs: {
         attendanceRestricted: !canSeeAttendance,
         attendance,
         tasksRestricted: !canSeeTasks,
         tasks,
-        projects: projects.map((p) => ({
-          ...p,
-          progressPercent:
-            p.total_tasks > 0 ? Math.round((p.completed_tasks / p.total_tasks) * 100) : 0,
-        })),
+        projects: projects.filter(Boolean),
         documents,
       },
     });
   });
 
-  // Create employee (Admin only)
-  router.post("/", requirePermission("employees.manage"), (req, res) => {
-    const parsed = createEmployeeSchema.safeParse(req.body);
+  // Admin approves a pending registration
+  router.post("/:id/approve", requirePermission("employees.manage"), async (req, res) => {
+    const targetId = String(req.params.id);
+    const parsed = approveEmployeeSchema.safeParse(req.body || {});
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid employee payload" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid approval details." });
       return;
     }
 
-    const data = parsed.data;
-    const email = data.email.trim().toLowerCase();
+    const userRef = db.collection(COLLECTIONS.users).doc(targetId);
+    const profileRef = db.collection(COLLECTIONS.employeeProfiles).doc(targetId);
+    const [userSnap, profileSnap] = await Promise.all([userRef.get(), profileRef.get()]);
 
-    const existing = db.prepare(`SELECT id FROM users WHERE LOWER(email) = ?`).get(email);
-    if (existing) {
-      res.status(409).json({ error: "An account with this work email already exists." });
+    if (!userSnap.exists) {
+      res.status(404).json({ error: "Registration record not found." });
       return;
     }
 
-    const roleRow = db.prepare(`SELECT id FROM roles WHERE slug = ?`).get(data.roleSlug) as
-      | { id: number }
-      | undefined;
-    if (!roleRow) {
-      res.status(400).json({ error: "Invalid role specified." });
-      return;
-    }
-
-    const countRow = db.prepare(`SELECT COUNT(*) as cnt FROM employee_profiles`).get() as {
-      cnt: number;
-    };
+    const d = parsed.data;
+    const existingCode = String(profileSnap.data()?.employeeCode || "").trim();
     const employeeCode =
-      data.employeeCode?.trim().toUpperCase() ||
-      `GS-${String(countRow.cnt + 1).padStart(3, "0")}`;
+      d.employeeCode?.trim().toUpperCase() || existingCode || (await nextEmployeeCode(db));
 
-    const codeExists = db
-      .prepare(`SELECT id FROM employee_profiles WHERE employee_code = ?`)
-      .get(employeeCode);
-    if (codeExists) {
+    // Check employee code uniqueness
+    const dupCodeSnap = await db
+      .collection(COLLECTIONS.employeeProfiles)
+      .where("employeeCode", "==", employeeCode)
+      .limit(2)
+      .get();
+    if (dupCodeSnap.docs.some((doc) => doc.id !== targetId)) {
       res.status(409).json({ error: `Employee ID ${employeeCode} is already in use.` });
       return;
     }
 
-    const passwordHash = hashPassword(data.password);
-    const userInsert = db
-      .prepare(`INSERT INTO users (email, password_hash, role_id, is_active, is_demo) VALUES (?, ?, ?, 1, 0)`)
-      .run(email, passwordHash, roleRow.id);
-    const newUserId = Number(userInsert.lastInsertRowid);
-
-    db.prepare(
-      `INSERT INTO employee_profiles (
-        user_id, employee_code, full_name, designation, department_id, reporting_manager_id,
-        joining_date, work_email, phone, personal_email, emergency_contact, address,
-        skills_json, bio, employment_status, hr_notes, is_demo
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
-    ).run(
-      newUserId,
-      employeeCode,
-      data.fullName.trim(),
-      data.designation.trim(),
-      data.departmentId ?? null,
-      data.reportingManagerId ?? req.user!.id,
-      data.joiningDate,
-      email,
-      data.phone,
-      data.personalEmail,
-      data.emergencyContact,
-      data.address,
-      JSON.stringify(data.skills),
-      data.bio,
-      data.employmentStatus,
-      data.hrNotes
+    const batch = db.batch();
+    batch.update(userRef, {
+      roleSlug: d.roleSlug,
+      accountStatus: "approved",
+      approvedBy: req.user!.uid,
+      approvedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      profileRef,
+      {
+        employeeCode,
+        ...(d.designation ? { designation: d.designation.trim() } : {}),
+        ...(d.departmentId !== undefined ? { departmentId: d.departmentId } : {}),
+        managerId: d.managerId ?? req.user!.uid,
+        ...(d.joiningDate ? { joiningDate: d.joiningDate } : {}),
+        employmentStatus: "active",
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
     );
+    await batch.commit();
 
-    db.prepare(
-      `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-       VALUES (?, 'welcome', 'Welcome to Grow Socialee', 'Your portal profile has been set up.', '/profile', 0, 0)`
-    ).run(newUserId);
+    await auth.updateUser(targetId, { disabled: false });
+    await auth.setCustomUserClaims(targetId, { roleSlug: d.roleSlug, accountStatus: "approved" });
 
-    logAudit(db, req.user!.id, "employee.created", "user", newUserId, {
+    await logAudit(db, req.user!.uid, "employee.approved", "user", targetId, {
+      roleSlug: d.roleSlug,
       employeeCode,
-      fullName: data.fullName,
-      roleSlug: data.roleSlug,
+      departmentId: d.departmentId ?? null,
     });
 
-    res.status(201).json({ id: newUserId, employeeCode });
+    await createNotification(db, {
+      userId: targetId,
+      type: "account_approved",
+      title: "Portal access approved",
+      body: `Your Grow Socialee account (${employeeCode}) has been approved with the ${d.roleSlug} role.`,
+      link: "/",
+      emailEventType: "account_approved",
+      emailIdempotencyKey: `approved:${targetId}`,
+    });
+
+    res.json({ ok: true, employeeCode });
   });
 
-  // Update employee (Admin can edit full record; Employee can only update safe personal fields on self)
-  router.patch("/:id", requireAuth, (req, res) => {
-    const targetId = Number(req.params.id);
-    if (!Number.isInteger(targetId) || targetId <= 0) {
-      res.status(400).json({ error: "Invalid employee ID" });
+  // Admin rejects a pending registration
+  router.post("/:id/reject", requirePermission("employees.manage"), async (req, res) => {
+    const targetId = String(req.params.id);
+    const userRef = db.collection(COLLECTIONS.users).doc(targetId);
+    const snap = await userRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "User not found." });
+      return;
+    }
+    if (snap.data()?.accountStatus === "approved") {
+      res.status(400).json({ error: "Use deactivate for already approved employees." });
+      return;
+    }
+    await userRef.update({
+      accountStatus: "rejected",
+      updatedAt: serverTimestamp(),
+    });
+    await auth.setCustomUserClaims(targetId, { roleSlug: "employee", accountStatus: "rejected" });
+    await auth.revokeRefreshTokens(targetId);
+    await logAudit(db, req.user!.uid, "employee.rejected", "user", targetId);
+    res.json({ ok: true });
+  });
+
+  // Create employee directly (Admin only; uses Firebase Auth + Firestore)
+  router.post("/", requirePermission("employees.manage"), async (req, res) => {
+    const parsed = createEmployeeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid employee payload." });
       return;
     }
 
+    const d = parsed.data;
+    const email = d.email.trim().toLowerCase();
+
+    const dupEmail = await db.collection(COLLECTIONS.users).where("email", "==", email).limit(1).get();
+    if (!dupEmail.empty) {
+      res.status(409).json({ error: "An account with this work email already exists." });
+      return;
+    }
+
+    const employeeCode = d.employeeCode?.trim().toUpperCase() || (await nextEmployeeCode(db));
+    const dupCode = await db
+      .collection(COLLECTIONS.employeeProfiles)
+      .where("employeeCode", "==", employeeCode)
+      .limit(1)
+      .get();
+    if (!dupCode.empty) {
+      res.status(409).json({ error: `Employee ID ${employeeCode} is already in use.` });
+      return;
+    }
+
+    // Create Firebase Auth user (never store passwords in Firestore!)
+    let fbUser;
+    try {
+      fbUser = await auth.createUser({
+        email,
+        displayName: d.fullName.trim(),
+        emailVerified: false,
+        ...(d.password ? { password: d.password } : {}),
+        disabled: d.employmentStatus === "inactive",
+      });
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "auth/email-already-exists") {
+        res.status(409).json({ error: "This email is already registered in Firebase Authentication." });
+        return;
+      }
+      throw err;
+    }
+
+    const newUid = fbUser.uid;
+    const batch = db.batch();
+    batch.set(db.collection(COLLECTIONS.users).doc(newUid), {
+      uid: newUid,
+      email,
+      displayName: d.fullName.trim(),
+      photoURL: "",
+      roleSlug: d.roleSlug,
+      accountStatus: "approved",
+      emailVerified: false,
+      authProviders: d.password ? ["password"] : [],
+      approvedBy: req.user!.uid,
+      approvedAt: serverTimestamp(),
+      lastLoginAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(db.collection(COLLECTIONS.employeeProfiles).doc(newUid), {
+      userId: newUid,
+      employeeCode,
+      fullName: d.fullName.trim(),
+      designation: d.designation.trim(),
+      departmentId: d.departmentId ?? null,
+      managerId: d.reportingManagerId ?? req.user!.uid,
+      joiningDate: d.joiningDate,
+      workEmail: email,
+      phone: d.phone,
+      personalEmail: d.personalEmail,
+      emergencyContact: d.emergencyContact,
+      address: d.address,
+      dateOfBirth: d.dateOfBirth,
+      skills: d.skills,
+      avatarUrl: "",
+      bio: d.bio,
+      employmentStatus: d.employmentStatus,
+      hrNotes: d.hrNotes,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(db.collection(COLLECTIONS.userPreferences).doc(newUid), {
+      userId: newUid,
+      email_notifications: true,
+      task_alerts: true,
+      leave_alerts: true,
+      announcement_alerts: true,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    await auth.setCustomUserClaims(newUid, { roleSlug: d.roleSlug, accountStatus: "approved" });
+
+    await createNotification(db, {
+      userId: newUid,
+      type: "welcome",
+      title: "Welcome to Grow Socialee",
+      body: "Your portal profile has been set up. Please verify your email address to sign in.",
+      link: "/profile",
+      emailEventType: "welcome",
+      emailIdempotencyKey: `welcome:${newUid}`,
+    });
+
+    await logAudit(db, req.user!.uid, "employee.created", "user", newUid, {
+      employeeCode,
+      fullName: d.fullName,
+      roleSlug: d.roleSlug,
+    });
+
+    res.status(201).json({ id: newUid, employeeCode });
+  });
+
+  // Update employee (Admin full update; Employee safe self-update)
+  router.patch("/:id", requireAuth, async (req, res) => {
+    const targetId = String(req.params.id);
     const canManage = req.user!.permissions.has("employees.manage");
-    const isSelf = req.user!.id === targetId;
+    const isSelf = req.user!.uid === targetId;
 
     if (!canManage && !isSelf) {
       res.status(403).json({ error: "You do not have permission to edit another employee's profile." });
       return;
     }
 
-    const existing = db
-      .prepare(`SELECT id FROM users WHERE id = ?`)
-      .get(targetId) as { id: number } | undefined;
-    if (!existing) {
-      res.status(404).json({ error: "Employee not found" });
+    const userRef = db.collection(COLLECTIONS.users).doc(targetId);
+    const profileRef = db.collection(COLLECTIONS.employeeProfiles).doc(targetId);
+    const [userSnap, profileSnap] = await Promise.all([userRef.get(), profileRef.get()]);
+    if (!userSnap.exists || !profileSnap.exists) {
+      res.status(404).json({ error: "Employee not found." });
       return;
     }
 
     if (!canManage) {
-      // Check if employee attempted to alter restricted fields
       const restrictedKeys = [
         "fullName",
         "designation",
@@ -463,9 +869,9 @@ export function createEmployeesRouter(db: DatabaseSync): Router {
         "joiningDate",
         "employmentStatus",
         "hrNotes",
+        "accountStatus",
       ];
-      const attemptedRestricted = restrictedKeys.some((k) => k in (req.body || {}));
-      if (attemptedRestricted) {
+      if (restrictedKeys.some((k) => k in (req.body || {}))) {
         res.status(403).json({
           error: "Employees cannot change role, department, employment status, or HR records.",
         });
@@ -474,167 +880,148 @@ export function createEmployeesRouter(db: DatabaseSync): Router {
 
       const parsed = selfUpdateSchema.safeParse(req.body);
       if (!parsed.success) {
-        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid profile update" });
+        res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid profile update." });
         return;
       }
 
       const d = parsed.data;
-      const updates: string[] = [];
-      const params: Array<string | number | null> = [];
+      const updates: Record<string, unknown> = { updatedAt: serverTimestamp() };
+      if (d.phone !== undefined) updates.phone = d.phone;
+      if (d.personalEmail !== undefined) updates.personalEmail = d.personalEmail;
+      if (d.emergencyContact !== undefined) updates.emergencyContact = d.emergencyContact;
+      if (d.address !== undefined) updates.address = d.address;
+      if (d.dateOfBirth !== undefined) updates.dateOfBirth = d.dateOfBirth;
+      if (d.skills !== undefined) updates.skills = d.skills;
+      if (d.bio !== undefined) updates.bio = d.bio;
 
-      if (d.phone !== undefined) {
-        updates.push("phone = ?");
-        params.push(d.phone);
-      }
-      if (d.personalEmail !== undefined) {
-        updates.push("personal_email = ?");
-        params.push(d.personalEmail);
-      }
-      if (d.emergencyContact !== undefined) {
-        updates.push("emergency_contact = ?");
-        params.push(d.emergencyContact);
-      }
-      if (d.address !== undefined) {
-        updates.push("address = ?");
-        params.push(d.address);
-      }
-      if (d.skills !== undefined) {
-        updates.push("skills_json = ?");
-        params.push(JSON.stringify(d.skills));
-      }
-      if (d.bio !== undefined) {
-        updates.push("bio = ?");
-        params.push(d.bio);
-      }
-      if (d.avatarUrl !== undefined) {
-        updates.push("avatar_url = ?");
-        params.push(d.avatarUrl);
-      }
-
-      if (updates.length > 0) {
-        updates.push("updated_at = datetime('now')");
-        params.push(targetId);
-        db.prepare(`UPDATE employee_profiles SET ${updates.join(", ")} WHERE user_id = ?`).run(
-          ...params
-        );
-        logAudit(db, req.user!.id, "employee.self_updated", "user", targetId, {
-          fields: Object.keys(d),
-        });
-      }
-
+      await profileRef.update(updates);
+      await logAudit(db, req.user!.uid, "employee.self_updated", "user", targetId, {
+        fields: Object.keys(d),
+      });
       res.json({ ok: true });
       return;
     }
 
     const parsed = adminUpdateSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid update payload" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid update payload." });
       return;
     }
 
     const d = parsed.data;
-    if (d.roleSlug) {
-      if (targetId === req.user!.id && d.roleSlug !== "admin") {
+    const currentUser = userSnap.data() || {};
+    if (d.roleSlug && d.roleSlug !== currentUser.roleSlug) {
+      if (targetId === req.user!.uid && d.roleSlug !== "admin") {
         res.status(400).json({ error: "You cannot downgrade your own admin role." });
         return;
       }
-      const roleRow = db.prepare(`SELECT id FROM roles WHERE slug = ?`).get(d.roleSlug) as
-        | { id: number }
-        | undefined;
-      if (!roleRow) {
-        res.status(400).json({ error: "Invalid role" });
-        return;
+      if (currentUser.roleSlug === "admin" && d.roleSlug !== "admin") {
+        const remaining = await countOtherActiveAdmins(services, targetId);
+        if (remaining === 0) {
+          res.status(400).json({ error: "Cannot demote the last active administrator." });
+          return;
+        }
       }
-      db.prepare(`UPDATE users SET role_id = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        roleRow.id,
-        targetId
-      );
+      await userRef.update({ roleSlug: d.roleSlug, updatedAt: serverTimestamp() });
+      await auth.setCustomUserClaims(targetId, {
+        roleSlug: d.roleSlug,
+        accountStatus: currentUser.accountStatus || "approved",
+      });
     }
 
-    const updates: string[] = [];
-    const params: Array<string | number | null> = [];
-    const mapField = (col: string, val: string | number | null | undefined) => {
-      if (val !== undefined) {
-        updates.push(`${col} = ?`);
-        params.push(val);
-      }
-    };
-
-    mapField("full_name", d.fullName);
-    mapField("designation", d.designation);
-    mapField("department_id", d.departmentId);
-    mapField("reporting_manager_id", d.reportingManagerId);
-    mapField("joining_date", d.joiningDate);
-    mapField("phone", d.phone);
-    mapField("personal_email", d.personalEmail);
-    mapField("emergency_contact", d.emergencyContact);
-    mapField("address", d.address);
-    if (d.skills !== undefined) {
-      mapField("skills_json", JSON.stringify(d.skills));
+    const profileUpdates: Record<string, unknown> = { updatedAt: serverTimestamp() };
+    if (d.fullName !== undefined) {
+      profileUpdates.fullName = d.fullName.trim();
+      await userRef.update({ displayName: d.fullName.trim(), updatedAt: serverTimestamp() });
     }
-    mapField("bio", d.bio);
-    mapField("avatar_url", d.avatarUrl);
-    mapField("employment_status", d.employmentStatus);
-    mapField("hr_notes", d.hrNotes);
+    if (d.designation !== undefined) profileUpdates.designation = d.designation.trim();
+    if (d.departmentId !== undefined) profileUpdates.departmentId = d.departmentId;
+    if (d.reportingManagerId !== undefined) profileUpdates.managerId = d.reportingManagerId;
+    if (d.joiningDate !== undefined) profileUpdates.joiningDate = d.joiningDate;
+    if (d.phone !== undefined) profileUpdates.phone = d.phone;
+    if (d.personalEmail !== undefined) profileUpdates.personalEmail = d.personalEmail;
+    if (d.emergencyContact !== undefined) profileUpdates.emergencyContact = d.emergencyContact;
+    if (d.address !== undefined) profileUpdates.address = d.address;
+    if (d.dateOfBirth !== undefined) profileUpdates.dateOfBirth = d.dateOfBirth;
+    if (d.skills !== undefined) profileUpdates.skills = d.skills;
+    if (d.bio !== undefined) profileUpdates.bio = d.bio;
+    if (d.avatarUrl !== undefined) profileUpdates.avatarUrl = d.avatarUrl;
+    if (d.employmentStatus !== undefined) profileUpdates.employmentStatus = d.employmentStatus;
+    if (d.hrNotes !== undefined) profileUpdates.hrNotes = d.hrNotes;
 
-    if (updates.length > 0) {
-      updates.push("updated_at = datetime('now')");
-      params.push(targetId);
-      db.prepare(`UPDATE employee_profiles SET ${updates.join(", ")} WHERE user_id = ?`).run(
-        ...params
-      );
-    }
-
-    logAudit(db, req.user!.id, "employee.admin_updated", "user", targetId, {
+    await profileRef.update(profileUpdates);
+    await logAudit(db, req.user!.uid, "employee.admin_updated", "user", targetId, {
       fields: Object.keys(d),
     });
 
     res.json({ ok: true });
   });
 
-  // Deactivate employee (Admin only)
-  router.post("/:id/deactivate", requirePermission("employees.manage"), (req, res) => {
-    const targetId = Number(req.params.id);
-    if (targetId === req.user!.id) {
+  // Deactivate employee (Admin only; prevents self-deactivation and last-admin removal)
+  router.post("/:id/deactivate", requirePermission("employees.manage"), async (req, res) => {
+    const targetId = String(req.params.id);
+    if (targetId === req.user!.uid) {
       res.status(400).json({ error: "You cannot deactivate your own account." });
       return;
     }
 
-    const row = db.prepare(`SELECT id FROM users WHERE id = ?`).get(targetId);
-    if (!row) {
-      res.status(404).json({ error: "Employee not found" });
+    const userRef = db.collection(COLLECTIONS.users).doc(targetId);
+    const snap = await userRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Employee not found." });
       return;
     }
 
-    db.prepare(`UPDATE users SET is_active = 0, updated_at = datetime('now') WHERE id = ?`).run(
-      targetId
-    );
-    db.prepare(
-      `UPDATE employee_profiles SET employment_status = 'inactive', updated_at = datetime('now') WHERE user_id = ?`
-    ).run(targetId);
-    db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(targetId);
+    if (snap.data()?.roleSlug === "admin") {
+      const remaining = await countOtherActiveAdmins(services, targetId);
+      if (remaining === 0) {
+        res.status(400).json({ error: "Cannot deactivate the last active administrator." });
+        return;
+      }
+    }
 
-    logAudit(db, req.user!.id, "employee.deactivated", "user", targetId);
+    const batch = db.batch();
+    batch.update(userRef, { accountStatus: "disabled", updatedAt: serverTimestamp() });
+    batch.update(db.collection(COLLECTIONS.employeeProfiles).doc(targetId), {
+      employmentStatus: "inactive",
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+
+    await auth.updateUser(targetId, { disabled: true });
+    await auth.setCustomUserClaims(targetId, {
+      roleSlug: snap.data()?.roleSlug || "employee",
+      accountStatus: "disabled",
+    });
+    await auth.revokeRefreshTokens(targetId);
+
+    await logAudit(db, req.user!.uid, "employee.deactivated", "user", targetId);
     res.json({ ok: true });
   });
 
   // Reactivate employee (Admin only)
-  router.post("/:id/reactivate", requirePermission("employees.manage"), (req, res) => {
-    const targetId = Number(req.params.id);
-    const row = db.prepare(`SELECT id FROM users WHERE id = ?`).get(targetId);
-    if (!row) {
-      res.status(404).json({ error: "Employee not found" });
+  router.post("/:id/reactivate", requirePermission("employees.manage"), async (req, res) => {
+    const targetId = String(req.params.id);
+    const userRef = db.collection(COLLECTIONS.users).doc(targetId);
+    const snap = await userRef.get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Employee not found." });
       return;
     }
 
-    db.prepare(`UPDATE users SET is_active = 1, updated_at = datetime('now') WHERE id = ?`).run(
-      targetId
-    );
-    db.prepare(
-      `UPDATE employee_profiles SET employment_status = 'active', updated_at = datetime('now') WHERE user_id = ?`
-    ).run(targetId);
+    const roleSlug = String(snap.data()?.roleSlug || "employee");
+    const batch = db.batch();
+    batch.update(userRef, { accountStatus: "approved", updatedAt: serverTimestamp() });
+    batch.update(db.collection(COLLECTIONS.employeeProfiles).doc(targetId), {
+      employmentStatus: "active",
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
 
-    logAudit(db, req.user!.id, "employee.reactivated", "user", targetId);
+    await auth.updateUser(targetId, { disabled: false });
+    await auth.setCustomUserClaims(targetId, { roleSlug, accountStatus: "approved" });
+
+    await logAudit(db, req.user!.uid, "employee.reactivated", "user", targetId);
     res.json({ ok: true });
   });
 

@@ -1,8 +1,27 @@
-import type { DatabaseSync } from "node:sqlite";
+import crypto from "node:crypto";
 import { Router } from "express";
 import { z } from "zod";
-import { requireAuth, requirePermission } from "../auth.js";
-import { logAudit } from "../db.js";
+import type { FirebaseAdminServices } from "../firebase/admin.js";
+import { logAudit } from "../firebase/audit.js";
+import {
+  COLLECTIONS,
+  diffDaysInclusive,
+  getBusinessDate,
+  getDocsByIds,
+  serverTimestamp,
+  toIsoOrNull,
+  toIsoString,
+} from "../firebase/firestore.js";
+import { createNotification } from "../firebase/notifications.js";
+import {
+  buildHrDocStoragePath,
+  deleteObjectQuietly,
+  downloadBufferFromStorage,
+  isAllowedMimeType,
+  MAX_UPLOAD_BYTES,
+  uploadBufferToStorage,
+} from "../firebase/storage.js";
+import { requireAuth, requirePermission } from "../middleware/firebaseAuth.js";
 
 const leaveRequestSchema = z.object({
   leaveType: z.string().min(2).max(60),
@@ -31,46 +50,63 @@ const hrDocSchema = z.object({
   category: z.string().min(2).max(60),
   description: z.string().max(600).optional().default(""),
   accessLevel: z.enum(["all", "manager_only", "owner_only"]).default("all"),
-  fileUrl: z.string().min(4).max(400),
+  ownerUserId: z.string().min(1).nullable().optional(),
+  fileUrl: z.string().max(400).optional().default(""),
+  fileName: z.string().max(160).optional(),
+  mimeType: z.string().max(120).optional(),
+  base64Data: z.string().optional(),
   version: z.string().max(20).optional().default("1.0"),
 });
 
-export function createHrRouter(db: DatabaseSync): Router {
+export function createHrRouter(services: FirebaseAdminServices): Router {
   const router = Router();
+  const { db, storage, storageBucket } = services;
 
-  // Page 09: Monthly Attendance History
-  router.get("/attendance/history", requirePermission("attendance.self"), (req, res) => {
+  // Monthly attendance history
+  router.get("/attendance/history", requirePermission("attendance.self"), async (req, res) => {
     const monthParam =
       typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month)
         ? req.query.month
-        : new Date().toISOString().slice(0, 7);
+        : getBusinessDate().slice(0, 7);
 
     const canViewAll = req.user!.permissions.has("attendance.view_all");
-    const requestedUserId = req.query.userId ? Number(req.query.userId) : req.user!.id;
+    const requestedUserId =
+      typeof req.query.userId === "string" && req.query.userId.trim()
+        ? req.query.userId.trim()
+        : req.user!.uid;
 
-    if (!canViewAll && requestedUserId !== req.user!.id) {
+    if (!canViewAll && requestedUserId !== req.user!.uid) {
       res.status(403).json({ error: "Employees can view only their own attendance history." });
       return;
     }
 
-    const records = db
-      .prepare(
-        `SELECT ar.id, ar.work_date, ar.check_in_at, ar.check_out_at, ar.status,
-                ar.late_minutes, ar.total_minutes, ar.note
-         FROM attendance_records ar
-         WHERE ar.user_id = ? AND substr(ar.work_date, 1, 7) = ?
-         ORDER BY ar.work_date ASC`
-      )
-      .all(requestedUserId, monthParam) as Array<{
-      id: number;
-      work_date: string;
-      check_in_at: string | null;
-      check_out_at: string | null;
-      status: string;
-      late_minutes: number;
-      total_minutes: number;
-      note: string;
-    }>;
+    const startDate = `${monthParam}-01`;
+    const endDate = `${monthParam}-31`;
+
+    const recordsSnap = await db
+      .collection(COLLECTIONS.attendanceRecords)
+      .where("userId", "==", requestedUserId)
+      .get();
+
+    const records = recordsSnap.docs
+      .filter((d) => {
+        const wd = String(d.data()?.workDate || "");
+        return wd >= startDate && wd <= endDate;
+      })
+      .map((d) => {
+        const a = d.data() || {};
+        return {
+          id: d.id,
+          work_date: String(a.workDate || ""),
+          check_in_at: toIsoOrNull(a.checkInAt),
+          check_out_at: toIsoOrNull(a.checkOutAt),
+          status: String(a.status || "present"),
+          late_minutes: Number(a.lateMinutes || 0),
+          total_minutes: Number(a.totalMinutes || 0),
+          note: String(a.note || ""),
+        };
+      })
+      .sort((a, b) => a.work_date.localeCompare(b.work_date));
 
     const summary = {
       present: records.filter((r) => r.status === "present").length,
@@ -81,17 +117,26 @@ export function createHrRouter(db: DatabaseSync): Router {
       totalMinutes: records.reduce((acc, r) => acc + r.total_minutes, 0),
     };
 
-    const employees = canViewAll
-      ? db
-          .prepare(
-            `SELECT u.id, ep.full_name, ep.employee_code, ep.designation
-             FROM users u
-             JOIN employee_profiles ep ON ep.user_id = u.id
-             WHERE u.is_active = 1
-             ORDER BY ep.employee_code ASC`
-          )
-          .all()
-      : [];
+    let employees: Array<{ id: string; full_name: string; employee_code: string; designation: string }> = [];
+    if (canViewAll) {
+      const uSnap = await db.collection(COLLECTIONS.users).where("accountStatus", "==", "approved").get();
+      const profiles = await getDocsByIds(
+        db,
+        COLLECTIONS.employeeProfiles,
+        uSnap.docs.map((d) => d.id)
+      );
+      employees = uSnap.docs
+        .map((d) => {
+          const p = profiles.get(d.id) || {};
+          return {
+            id: d.id,
+            full_name: String(p.fullName || d.data()?.displayName || ""),
+            employee_code: String(p.employeeCode || ""),
+            designation: String(p.designation || ""),
+          };
+        })
+        .sort((a, b) => a.employee_code.localeCompare(b.employee_code));
+    }
 
     res.json({
       month: monthParam,
@@ -103,261 +148,451 @@ export function createHrRouter(db: DatabaseSync): Router {
     });
   });
 
-  // Page 10: Leave Management
-  router.get("/leaves", requirePermission("leaves.self"), (req, res) => {
+  // Leave Management
+  router.get("/leaves", requirePermission("leaves.self"), async (req, res) => {
     const canApprove = req.user!.permissions.has("leaves.approve");
 
-    const myRequests = db
-      .prepare(
-        `SELECT lr.*, rev.full_name as reviewer_name
-         FROM leave_requests lr
-         LEFT JOIN employee_profiles rev ON rev.user_id = lr.reviewed_by
-         WHERE lr.user_id = ?
-         ORDER BY lr.created_at DESC`
-      )
-      .all(req.user!.id);
+    const mySnap = await db
+      .collection(COLLECTIONS.leaveRequests)
+      .where("userId", "==", req.user!.uid)
+      .get();
 
-    const teamRequests = canApprove
-      ? db
-          .prepare(
-            `SELECT lr.*, ep.full_name, ep.designation, ep.employee_code,
-                    COALESCE(d.name, 'Unassigned') as department_name,
-                    rev.full_name as reviewer_name
-             FROM leave_requests lr
-             JOIN employee_profiles ep ON ep.user_id = lr.user_id
-             LEFT JOIN departments d ON d.id = ep.department_id
-             LEFT JOIN employee_profiles rev ON rev.user_id = lr.reviewed_by
-             ORDER BY CASE lr.status WHEN 'pending' THEN 0 ELSE 1 END, lr.created_at DESC`
-          )
-          .all()
+    const teamSnap = canApprove
+      ? await db.collection(COLLECTIONS.leaveRequests).orderBy("createdAt", "desc").get()
+      : null;
+
+    const allProfileIds = Array.from(
+      new Set([
+        ...mySnap.docs.map((d) => String(d.data()?.reviewedBy || "")),
+        ...(teamSnap ? teamSnap.docs.flatMap((d) => [String(d.data()?.userId || ""), String(d.data()?.reviewedBy || "")]) : []),
+      ])
+    ).filter(Boolean);
+
+    const [profiles, deptsSnap] = await Promise.all([
+      getDocsByIds(db, COLLECTIONS.employeeProfiles, allProfileIds),
+      db.collection(COLLECTIONS.departments).get(),
+    ]);
+    const deptNames = new Map(deptsSnap.docs.map((d) => [d.id, String(d.data()?.name || "Unassigned")]));
+
+    const myRequests = mySnap.docs
+      .map((d) => {
+        const l = d.data() || {};
+        const revId = l.reviewedBy ? String(l.reviewedBy) : "";
+        return {
+          id: d.id,
+          user_id: String(l.userId || ""),
+          leave_type: String(l.leaveType || ""),
+          start_date: String(l.startDate || ""),
+          end_date: String(l.endDate || ""),
+          days_count: Number(l.daysCount || 1),
+          reason: String(l.reason || ""),
+          status: String(l.status || "pending"),
+          reviewer_remarks: String(l.reviewerRemarks || ""),
+          reviewer_name: revId ? String(profiles.get(revId)?.fullName || "") : null,
+          created_at: toIsoString(l.createdAt),
+        };
+      })
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+
+    const teamRequests = teamSnap
+      ? teamSnap.docs
+          .map((d) => {
+            const l = d.data() || {};
+            const uid = String(l.userId || "");
+            const revId = l.reviewedBy ? String(l.reviewedBy) : "";
+            const p = profiles.get(uid) || {};
+            const deptId = p.departmentId ? String(p.departmentId) : "";
+            return {
+              id: d.id,
+              user_id: uid,
+              leave_type: String(l.leaveType || ""),
+              start_date: String(l.startDate || ""),
+              end_date: String(l.endDate || ""),
+              days_count: Number(l.daysCount || 1),
+              reason: String(l.reason || ""),
+              status: String(l.status || "pending"),
+              reviewer_remarks: String(l.reviewerRemarks || ""),
+              reviewer_name: revId ? String(profiles.get(revId)?.fullName || "") : null,
+              full_name: String(p.fullName || ""),
+              designation: String(p.designation || ""),
+              employee_code: String(p.employeeCode || ""),
+              department_name: deptId ? deptNames.get(deptId) || "Unassigned" : "Unassigned",
+              created_at: toIsoString(l.createdAt),
+            };
+          })
+          .sort((a, b) => {
+            const ap = a.status === "pending" ? 0 : 1;
+            const bp = b.status === "pending" ? 0 : 1;
+            if (ap !== bp) return ap - bp;
+            return b.created_at.localeCompare(a.created_at);
+          })
       : null;
 
     res.json({ myRequests, teamRequests, canApprove });
   });
 
-  router.post("/leaves", requirePermission("leaves.self"), (req, res) => {
+  router.post("/leaves", requirePermission("leaves.self"), async (req, res) => {
     const parsed = leaveRequestSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid leave request" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid leave request." });
       return;
     }
 
     const d = parsed.data;
-    const start = new Date(`${d.startDate}T00:00:00`);
-    const end = new Date(`${d.endDate}T00:00:00`);
-    if (end.getTime() < start.getTime()) {
+    const daysCount = diffDaysInclusive(d.startDate, d.endDate);
+    if (daysCount <= 0) {
       res.status(400).json({ error: "End date must be on or after start date." });
       return;
     }
-    const daysCount = Math.floor((end.getTime() - start.getTime()) / (24 * 60 * 60 * 1000)) + 1;
 
-    const insert = db
-      .prepare(
-        `INSERT INTO leave_requests (user_id, leave_type, start_date, end_date, days_count, reason, status, is_demo)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', 0)`
-      )
-      .run(req.user!.id, d.leaveType.trim(), d.startDate, d.endDate, daysCount, d.reason.trim());
-
-    const leaveId = Number(insert.lastInsertRowid);
-
-    // Notify Admins
-    const admins = db
-      .prepare(
-        `SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE r.slug = 'admin' AND u.is_active = 1`
-      )
-      .all() as Array<{ id: number }>;
-    for (const adm of admins) {
-      if (adm.id !== req.user!.id) {
-        db.prepare(
-          `INSERT INTO notifications (user_id, type, title, body, link, is_read, is_demo)
-           VALUES (?, 'leave_request', 'New leave request', ?, '/leaves', 0, 0)`
-        ).run(
-          adm.id,
-          `${req.user!.profile.fullName} requested ${daysCount} day(s) of ${d.leaveType}.`
-        );
-      }
+    // Prevent overlapping pending/approved leave requests for the same employee
+    const existingSnap = await db
+      .collection(COLLECTIONS.leaveRequests)
+      .where("userId", "==", req.user!.uid)
+      .get();
+    const overlaps = existingSnap.docs.some((doc) => {
+      const l = doc.data() || {};
+      if (l.status !== "pending" && l.status !== "approved") return false;
+      const s = String(l.startDate || "");
+      const e = String(l.endDate || "");
+      return d.startDate <= e && d.endDate >= s;
+    });
+    if (overlaps) {
+      res.status(409).json({ error: "You already have a pending or approved leave overlapping those dates." });
+      return;
     }
 
-    logAudit(db, req.user!.id, "leave.submitted", "leave_request", leaveId, {
+    const ref = await db.collection(COLLECTIONS.leaveRequests).add({
+      userId: req.user!.uid,
+      leaveType: d.leaveType.trim(),
+      startDate: d.startDate,
+      endDate: d.endDate,
+      daysCount,
+      reason: d.reason.trim(),
+      status: "pending",
+      reviewedBy: null,
+      reviewerRemarks: "",
+      reviewedAt: null,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const adminsSnap = await db
+      .collection(COLLECTIONS.users)
+      .where("roleSlug", "==", "admin")
+      .where("accountStatus", "==", "approved")
+      .get();
+    await Promise.all(
+      adminsSnap.docs
+        .filter((a) => a.id !== req.user!.uid)
+        .map((a) =>
+          createNotification(db, {
+            userId: a.id,
+            type: "leave_request",
+            title: "New leave request",
+            body: `${req.user!.profile.fullName} requested ${daysCount} day(s) of ${d.leaveType}.`,
+            link: "/leaves",
+          })
+        )
+    );
+
+    await logAudit(db, req.user!.uid, "leave.submitted", "leave_request", ref.id, {
       leaveType: d.leaveType,
       daysCount,
     });
-
-    res.status(201).json({ id: leaveId, daysCount });
+    res.status(201).json({ id: ref.id, daysCount });
   });
 
-  // Page 11: Unified Holidays & Calendar
-  router.get("/calendar", requireAuth, (req, res) => {
+  // Calendar
+  router.get("/calendar", requireAuth, async (req, res) => {
     const monthParam =
       typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month)
         ? req.query.month
-        : new Date().toISOString().slice(0, 7);
+        : getBusinessDate().slice(0, 7);
 
-    const holidays = db
-      .prepare(`SELECT id, title, holiday_date, type, description FROM holidays ORDER BY holiday_date ASC`)
-      .all();
+    const [holSnap, leavesSnap, projectsSnap, eventsSnap] = await Promise.all([
+      db.collection(COLLECTIONS.holidays).orderBy("holidayDate", "asc").get(),
+      db.collection(COLLECTIONS.leaveRequests).where("status", "==", "approved").get(),
+      db.collection(COLLECTIONS.projects).get(),
+      db.collection(COLLECTIONS.teamEvents).orderBy("eventDate", "asc").get(),
+    ]);
+
+    const profileIds = Array.from(
+      new Set([
+        ...leavesSnap.docs.map((d) => String(d.data()?.userId || "")),
+        ...eventsSnap.docs.map((d) => String(d.data()?.createdBy || "")),
+      ])
+    ).filter(Boolean);
+    const profiles = await getDocsByIds(db, COLLECTIONS.employeeProfiles, profileIds);
 
     const canSeeLeaveDetails = req.user!.permissions.has("leaves.approve");
-    const approvedLeavesRaw = db
-      .prepare(
-        `SELECT lr.id, lr.user_id, lr.start_date, lr.end_date, lr.leave_type, ep.full_name, ep.designation
-         FROM leave_requests lr
-         JOIN employee_profiles ep ON ep.user_id = lr.user_id
-         WHERE lr.status = 'approved'
-         ORDER BY lr.start_date ASC`
-      )
-      .all() as Array<{
-      id: number;
-      user_id: number;
-      start_date: string;
-      end_date: string;
-      leave_type: string;
-      full_name: string;
-      designation: string;
-    }>;
+    const approvedLeaves = leavesSnap.docs
+      .map((d) => {
+        const l = d.data() || {};
+        const uid = String(l.userId || "");
+        const p = profiles.get(uid) || {};
+        return {
+          id: d.id,
+          start_date: String(l.startDate || ""),
+          end_date: String(l.endDate || ""),
+          leave_type: canSeeLeaveDetails || uid === req.user!.uid ? String(l.leaveType || "") : "On Leave",
+          full_name: String(p.fullName || "Team Member"),
+          designation: String(p.designation || ""),
+        };
+      })
+      .sort((a, b) => a.start_date.localeCompare(b.start_date));
 
-    const approvedLeaves = approvedLeavesRaw.map((l) => ({
-      id: l.id,
-      start_date: l.start_date,
-      end_date: l.end_date,
-      leave_type: canSeeLeaveDetails || l.user_id === req.user!.id ? l.leave_type : "On Leave",
-      full_name: l.full_name,
-      designation: l.designation,
-    }));
-
-    const projectDeadlines = db
-      .prepare(
-        `SELECT id, name, client_name, deadline, status
-         FROM projects
-         WHERE status != 'completed'
-         ORDER BY deadline ASC`
-      )
-      .all();
-
-    const events = db
-      .prepare(
-        `SELECT te.id, te.title, te.event_date, te.event_time, te.category, te.description,
-                ep.full_name as created_by_name
-         FROM team_events te
-         LEFT JOIN employee_profiles ep ON ep.user_id = te.created_by
-         ORDER BY te.event_date ASC`
-      )
-      .all();
+    const projectDeadlines = projectsSnap.docs
+      .filter((d) => d.data()?.status !== "completed")
+      .map((d) => {
+        const p = d.data() || {};
+        return {
+          id: d.id,
+          name: String(p.name || ""),
+          client_name: String(p.clientName || ""),
+          deadline: String(p.deadline || ""),
+          status: String(p.status || "active"),
+        };
+      })
+      .sort((a, b) => a.deadline.localeCompare(b.deadline));
 
     res.json({
       month: monthParam,
-      holidays,
+      holidays: holSnap.docs.map((d) => {
+        const h = d.data() || {};
+        return {
+          id: d.id,
+          title: String(h.title || ""),
+          holiday_date: String(h.holidayDate || ""),
+          type: String(h.type || "company"),
+          description: String(h.description || ""),
+        };
+      }),
       approvedLeaves,
       projectDeadlines,
-      events,
+      events: eventsSnap.docs.map((d) => {
+        const ev = d.data() || {};
+        const cid = ev.createdBy ? String(ev.createdBy) : "";
+        return {
+          id: d.id,
+          title: String(ev.title || ""),
+          event_date: String(ev.eventDate || ""),
+          event_time: String(ev.eventTime || ""),
+          category: String(ev.category || "meeting"),
+          description: String(ev.description || ""),
+          created_by_name: cid ? String(profiles.get(cid)?.fullName || "") : null,
+        };
+      }),
       canManage: req.user!.permissions.has("settings.manage") || req.user!.permissions.has("projects.manage"),
     });
   });
 
-  router.post("/holidays", requirePermission("settings.manage"), (req, res) => {
+  router.post("/holidays", requirePermission("settings.manage"), async (req, res) => {
     const parsed = holidaySchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid holiday" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid holiday." });
       return;
     }
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO holidays (title, holiday_date, type, description, is_demo) VALUES (?, ?, ?, ?, 0)`
-      )
-      .run(d.title.trim(), d.holidayDate, d.type, d.description);
-    logAudit(db, req.user!.id, "holiday.created", "holiday", Number(insert.lastInsertRowid), d);
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    const ref = await db.collection(COLLECTIONS.holidays).add({
+      title: d.title.trim(),
+      holidayDate: d.holidayDate,
+      type: d.type,
+      description: d.description,
+      createdAt: serverTimestamp(),
+    });
+    await logAudit(db, req.user!.uid, "holiday.created", "holiday", ref.id, d);
+    res.status(201).json({ id: ref.id });
   });
 
-  router.post("/events", requireAuth, (req, res) => {
+  router.post("/events", requireAuth, async (req, res) => {
     if (!req.user!.permissions.has("projects.manage") && !req.user!.permissions.has("settings.manage")) {
-      res.status(403).json({ error: "Permission denied" });
+      res.status(403).json({ error: "Permission denied." });
       return;
     }
     const parsed = eventSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid event" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid event." });
       return;
     }
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO team_events (title, event_date, event_time, category, description, created_by, is_demo)
-         VALUES (?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(d.title.trim(), d.eventDate, d.eventTime, d.category, d.description, req.user!.id);
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
+    const ref = await db.collection(COLLECTIONS.teamEvents).add({
+      title: d.title.trim(),
+      eventDate: d.eventDate,
+      eventTime: d.eventTime,
+      category: d.category,
+      description: d.description,
+      createdBy: req.user!.uid,
+      createdAt: serverTimestamp(),
+    });
+    res.status(201).json({ id: ref.id });
   });
 
-  // Page 12: HR Documents & Policies + Acknowledgements
-  router.get("/hr-documents", requireAuth, (req, res) => {
+  // HR Documents & Policies
+  router.get("/hr-documents", requireAuth, async (req, res) => {
     const canManage = req.user!.permissions.has("employees.manage");
-    const docs = db
-      .prepare(
-        `SELECT hd.id, hd.title, hd.category, hd.description, hd.access_level, hd.file_url,
-                hd.version, hd.created_at, ep.full_name as uploaded_by_name,
-                EXISTS(
-                  SELECT 1 FROM hr_document_acknowledgements ack
-                  WHERE ack.document_id = hd.id AND ack.user_id = ?
-                ) as is_acknowledged,
-                (SELECT COUNT(*) FROM hr_document_acknowledgements ack WHERE ack.document_id = hd.id) as ack_count
-         FROM hr_documents hd
-         LEFT JOIN employee_profiles ep ON ep.user_id = hd.uploaded_by
-         WHERE hd.access_level = 'all'
-            OR (? = 1 AND hd.access_level = 'manager_only')
-            OR (hd.access_level = 'owner_only' AND hd.owner_user_id = ?)
-         ORDER BY hd.created_at DESC`
-      )
-      .all(req.user!.id, canManage ? 1 : 0, req.user!.id) as Array<Record<string, unknown>>;
+    const [docsSnap, acksSnap] = await Promise.all([
+      db.collection(COLLECTIONS.hrDocuments).orderBy("createdAt", "desc").get(),
+      db.collection(COLLECTIONS.hrDocumentAcknowledgements).get(),
+    ]);
+
+    const ackCounts = new Map<string, number>();
+    const myAcks = new Set<string>();
+    for (const a of acksSnap.docs) {
+      const docId = String(a.data()?.documentId || "");
+      const uid = String(a.data()?.userId || "");
+      if (docId) ackCounts.set(docId, (ackCounts.get(docId) || 0) + 1);
+      if (uid === req.user!.uid && docId) myAcks.add(docId);
+    }
+
+    const visibleDocs = docsSnap.docs.filter((d) => {
+      const data = d.data() || {};
+      if (data.accessLevel === "all") return true;
+      if (canManage && data.accessLevel === "manager_only") return true;
+      if (data.accessLevel === "owner_only" && data.ownerUserId === req.user!.uid) return true;
+      return false;
+    });
+
+    const uploaderProfiles = await getDocsByIds(
+      db,
+      COLLECTIONS.employeeProfiles,
+      visibleDocs.map((d) => String(d.data()?.uploadedBy || "")).filter(Boolean)
+    );
 
     res.json({
-      documents: docs.map((d) => ({
-        ...d,
-        isAcknowledged: d.is_acknowledged === 1,
-      })),
+      documents: visibleDocs.map((d) => {
+        const data = d.data() || {};
+        const uid = String(data.uploadedBy || "");
+        return {
+          id: d.id,
+          title: String(data.title || ""),
+          category: String(data.category || ""),
+          description: String(data.description || ""),
+          access_level: String(data.accessLevel || "all"),
+          file_url: String(data.fileUrl || ""),
+          version: String(data.version || "1.0"),
+          created_at: toIsoString(data.createdAt),
+          uploaded_by_name: uid ? String(uploaderProfiles.get(uid)?.fullName || "") : null,
+          isAcknowledged: myAcks.has(d.id),
+          ack_count: ackCounts.get(d.id) || 0,
+        };
+      }),
       canManage,
     });
   });
 
-  router.post("/hr-documents", requirePermission("employees.manage"), (req, res) => {
+  router.post("/hr-documents", requirePermission("employees.manage"), async (req, res) => {
     const parsed = hrDocSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid document" });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid document." });
       return;
     }
     const d = parsed.data;
-    const insert = db
-      .prepare(
-        `INSERT INTO hr_documents (title, category, description, access_level, file_url, version, uploaded_by, is_demo)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
-      )
-      .run(
-        d.title.trim(),
-        d.category.trim(),
-        d.description,
-        d.accessLevel,
-        d.fileUrl.trim(),
-        d.version,
-        req.user!.id
-      );
-    logAudit(db, req.user!.id, "hr_document.created", "hr_document", Number(insert.lastInsertRowid), {
-      title: d.title,
-    });
-    res.status(201).json({ id: Number(insert.lastInsertRowid) });
-  });
+    const docRef = db.collection(COLLECTIONS.hrDocuments).doc();
+    let fileUrl = d.fileUrl.trim();
+    let storagePath = "";
 
-  router.post("/hr-documents/:id/acknowledge", requireAuth, (req, res) => {
-    const docId = Number(req.params.id);
-    const doc = db.prepare(`SELECT id FROM hr_documents WHERE id = ?`).get(docId);
-    if (!doc) {
-      res.status(404).json({ error: "Document not found" });
+    if (d.base64Data && d.fileName && d.mimeType) {
+      if (!isAllowedMimeType(d.mimeType)) {
+        res.status(400).json({ error: "Unsupported or unsafe file type." });
+        return;
+      }
+      const cleanBase64 = d.base64Data.includes(",") ? d.base64Data.split(",")[1]! : d.base64Data;
+      const buffer = Buffer.from(cleanBase64, "base64");
+      if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        res.status(400).json({ error: "File size must be between 1 byte and 20 MB." });
+        return;
+      }
+      const fileId = crypto.randomUUID();
+      storagePath = buildHrDocStoragePath(docRef.id, fileId, d.fileName);
+      await uploadBufferToStorage(storage, storageBucket, storagePath, buffer, d.mimeType, {
+        documentId: docRef.id,
+        uploadedBy: req.user!.uid,
+      });
+      fileUrl = `/api/hr-documents/${docRef.id}/download`;
+    } else if (!fileUrl) {
+      res.status(400).json({ error: "Provide either a document link or upload a file." });
       return;
     }
-    db.prepare(
-      `INSERT OR IGNORE INTO hr_document_acknowledgements (document_id, user_id) VALUES (?, ?)`
-    ).run(docId, req.user!.id);
-    logAudit(db, req.user!.id, "hr_document.acknowledged", "hr_document", docId);
+
+    try {
+      await docRef.set({
+        title: d.title.trim(),
+        category: d.category.trim(),
+        description: d.description,
+        accessLevel: d.accessLevel,
+        ownerUserId: d.ownerUserId ?? null,
+        fileUrl,
+        storagePath: storagePath || null,
+        fileName: d.fileName || d.title.trim(),
+        version: d.version,
+        uploadedBy: req.user!.uid,
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      if (storagePath) await deleteObjectQuietly(storage, storageBucket, storagePath);
+      throw err;
+    }
+
+    await logAudit(db, req.user!.uid, "hr_document.created", "hr_document", docRef.id, {
+      title: d.title,
+    });
+    res.status(201).json({ id: docRef.id, fileUrl });
+  });
+
+  router.get("/hr-documents/:id/download", requireAuth, async (req, res) => {
+    const docId = String(req.params.id);
+    const snap = await db.collection(COLLECTIONS.hrDocuments).doc(docId).get();
+    if (!snap.exists) {
+      res.status(404).json({ error: "Document not found." });
+      return;
+    }
+    const d = snap.data() || {};
+    const canManage = req.user!.permissions.has("employees.manage");
+    const allowed =
+      d.accessLevel === "all" ||
+      (canManage && d.accessLevel === "manager_only") ||
+      (d.accessLevel === "owner_only" && d.ownerUserId === req.user!.uid);
+    if (!allowed) {
+      res.status(403).json({ error: "Permission denied." });
+      return;
+    }
+    const storagePath = String(d.storagePath || "");
+    if (!storagePath) {
+      res.status(404).json({ error: "No uploaded binary associated with this document." });
+      return;
+    }
+    try {
+      const { buffer, contentType } = await downloadBufferFromStorage(storage, storageBucket, storagePath);
+      const safeName = String(d.fileName || d.title || "document").replace(/["\r\n]/g, "");
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Disposition", `attachment; filename="${safeName}"`);
+      res.send(buffer);
+    } catch {
+      res.status(404).json({ error: "Document missing from storage." });
+    }
+  });
+
+  router.post("/hr-documents/:id/acknowledge", requireAuth, async (req, res) => {
+    const docId = String(req.params.id);
+    const docSnap = await db.collection(COLLECTIONS.hrDocuments).doc(docId).get();
+    if (!docSnap.exists) {
+      res.status(404).json({ error: "Document not found." });
+      return;
+    }
+    const ackId = `${docId}__${req.user!.uid}`;
+    await db
+      .collection(COLLECTIONS.hrDocumentAcknowledgements)
+      .doc(ackId)
+      .set(
+        {
+          documentId: docId,
+          userId: req.user!.uid,
+          acknowledgedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+    await logAudit(db, req.user!.uid, "hr_document.acknowledged", "hr_document", docId);
     res.json({ ok: true });
   });
 

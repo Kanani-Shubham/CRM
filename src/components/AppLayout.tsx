@@ -13,6 +13,7 @@ import {
   UserPlus,
   X,
 } from "lucide-react";
+import { collection, limit, onSnapshot, query, where } from "firebase/firestore";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -20,6 +21,7 @@ import { Avatar, cn } from "@/components/ui/Primitives";
 import { useAuth } from "@/context/AuthContext";
 import { useTheme } from "@/context/ThemeContext";
 import { apiRequest } from "@/lib/api";
+import { getFirebaseClient } from "@/lib/firebase";
 import { SIDEBAR_NAV } from "@/lib/navigation";
 import type { NotificationItem } from "@/types/portal";
 
@@ -60,26 +62,67 @@ export function AppLayout({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const loadNotifications = async () => {
-    try {
-      const data = await apiRequest<{
-        notifications: NotificationItem[];
-        unreadCount: number;
-      }>("/api/notifications");
-      setNotifications(data.notifications);
-      setUnreadCount(data.unreadCount);
-    } catch {
-      // Ignore silent background notification errors
-    }
-  };
-
   useEffect(() => {
-    if (user) {
-      void loadNotifications();
+    if (!user) {
+      setNotifications([]);
+      setUnreadCount(0);
+      return;
     }
-  }, [user, location.pathname]);
 
-  const markRead = async (id: number) => {
+    let unsub: (() => void) | undefined;
+    try {
+      const { db } = getFirebaseClient();
+      const q = query(
+        collection(db, "notifications"),
+        where("userId", "==", user.uid),
+        limit(30)
+      );
+      unsub = onSnapshot(
+        q,
+        (snap) => {
+          const items: NotificationItem[] = snap.docs
+            .map((d) => {
+              const n = d.data() || {};
+              const created = n.createdAt?.toDate ? n.createdAt.toDate().toISOString() : new Date().toISOString();
+              return {
+                id: d.id,
+                type: String(n.type || "general"),
+                title: String(n.title || ""),
+                body: String(n.body || ""),
+                link: String(n.link || ""),
+                isRead: Boolean(n.isRead),
+                created_at: created,
+              };
+            })
+            .sort((a, b) => b.created_at.localeCompare(a.created_at));
+          setNotifications(items);
+          setUnreadCount(items.filter((x) => !x.isRead).length);
+        },
+        () => {
+          // Fallback to authenticated API fetch if real-time listener is blocked/offline
+          void apiRequest<{ notifications: NotificationItem[]; unreadCount: number }>("/api/notifications")
+            .then((data) => {
+              setNotifications(data.notifications);
+              setUnreadCount(data.unreadCount);
+            })
+            .catch(() => {});
+        }
+      );
+    } catch {
+      void apiRequest<{ notifications: NotificationItem[]; unreadCount: number }>("/api/notifications")
+        .then((data) => {
+          setNotifications(data.notifications);
+          setUnreadCount(data.unreadCount);
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [user]);
+
+  const markRead = async (id: string) => {
     await apiRequest(`/api/notifications/${id}/read`, { method: "PATCH" });
     setNotifications((prev) =>
       prev.map((n) => (n.id === id ? { ...n, isRead: true } : n))
